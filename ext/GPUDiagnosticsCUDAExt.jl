@@ -343,8 +343,11 @@ function _ptxas_report(job)
     try
         cmd = `$(_ptxas_cmd()) --verbose --gpu-name $arch --output-file /dev/null $ptxfile`
         buf = IOBuffer()   # ptxas writes its report to stderr; capture both streams
-        run(pipeline(ignorestatus(cmd); stdout = buf, stderr = buf))
-        return GD._parse_ptxas_verbose(String(take!(buf)))
+        proc = run(pipeline(ignorestatus(cmd); stdout = buf, stderr = buf))
+        log = String(take!(buf))
+        # a failed assembly can still print part of a report: no figures are better than partial ones
+        success(proc) || error("ptxas failed on the regenerated PTX: " * first(strip(log), 240))
+        return GD._parse_ptxas_verbose(log)
     finally
         rm(ptxfile; force = true)
     end

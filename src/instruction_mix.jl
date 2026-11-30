@@ -343,6 +343,8 @@ function _parse_amd_isa(text::AbstractString)
     mem = _RawAccess[]
     stack = SourceFrame[]      # the source stack of the last `.loc`
     func = ""                  # the function the current block is in
+    files = Dict{Int, String}()                       # the `.file` table, for a `.loc` without a comment
+    buffer_scratch = true      # false once the target is known to have architected flat scratch
     function finish!()
         (label === nothing && isempty(opcodes)) && return
         lbl = label === nothing ? "%entry" : label
@@ -360,6 +362,16 @@ function _parse_amd_isa(text::AbstractString)
             in_metadata = false; continue
         end
         in_metadata && continue
+        m = match(r"^\s*\.amdgcn_target\s+\"[^\"]*-(gfx\w+)\"", line)
+        if m !== nothing     # gfx94x, gfx95x, gfx11 and later address scratch with `scratch_*` only
+            buffer_scratch = !occursin(r"^gfx(9[45]|1[1-9])", m[1])
+            continue
+        end
+        m = match(_AMD_FILE, line)
+        if m !== nothing
+            files[parse(Int, m[1])] = m[2] === nothing || isabspath(m[3]) ? String(m[3]) : joinpath(m[2], m[3])
+            continue
+        end
         m = match(r"^([.\w$]+):", line)
         is_label = m !== nothing && !startswith(line, " ") && !startswith(line, "\t")
         if is_label && occursin(r"^\.L(tmp|func_begin|func_end)\d+$", m[1])
@@ -389,14 +401,14 @@ function _parse_amd_isa(text::AbstractString)
         (is_label || startswith(something(label, ""), "%bb.") && isempty(opcodes) && occursin(_AMD_UNLABELLED_BLOCK, line)) && continue
         m = match(_AMD_LOC, line)
         if m !== nothing
-            stack = _amd_loc_stack(parse(Int, m[1]), m[2])
+            stack = _amd_loc_stack(parse(Int, m[2]), m[3], get(files, parse(Int, m[1]), nothing))
             continue
         end
         m = match(r"^\s+([a-z][a-z0-9_]*)\b(.*)$", line)
         m === nothing && continue          # other directives, comments, YAML
         op = m[1]
         push!(opcodes, op)
-        a = _amd_access(op, m[2], stack)
+        a = _amd_access(op, m[2], stack; buffer_scratch)
         a === nothing || push!(mem, a)
         if startswith(op, "s_cbranch") || op == "s_branch"
             operands = split(m[2], ';')[1]
@@ -425,6 +437,7 @@ function _parse_sass(text::AbstractString)
     stack = SourceFrame[]      # the inlining chain of the last `//## File` group, innermost first
     in_group = false
     func = ""                  # the function the current block is in
+    sections = 0               # `.text.<name>:` labels seen: offsets restart in each code section
     function finish!()
         (label === nothing && isempty(opcodes)) && return
         # code after an unconditional terminator without a label: reachable by nothing
@@ -448,11 +461,12 @@ function _parse_sass(text::AbstractString)
             finish!()
             label = m[1]
             _is_function_label(label) && (func = _function_name(label); stack = SourceFrame[]; in_group = false)
+            startswith(label, ".text.") && (sections += 1)
             continue
         end
         m = match(_SASS_INSTR, line)
         m === nothing && continue
-        offset, pred, op, operands = parse(Int, m[1]; base = 16), m[2], m[3], strip(m[4])
+        offset, pred, op, operands = (sections > 1 ? missing : parse(Int, m[1]; base = 16)), m[2], m[3], strip(m[4])
         push!(opcodes, op)
         in_group = false
         # `@!PT LDS RZ, [RZ]` is ptxas padding: a never-true predicate, no access
@@ -944,9 +958,10 @@ still has out-of-line callees) and `target`. Whole-module totals: IR loops are n
 
 `allocas` lists every `alloca` the optimizer left in the module as an [`IRAlloca`](@ref): the
 thread-private arrays and structs that are in memory, why (an access through a run-time index,
-an address passed to a call), how they are accessed and from which source lines. That is the
-cause behind the non-spill local accesses of [`memory_sites`](@ref), before the backend: a small
-one can still be promoted to registers there (AMD) or kept out of the stack frame (ptxas).
+an address passed to a call), how they are accessed and from which source lines. They are the
+candidates behind the non-spill local accesses of [`memory_sites`](@ref), before the backend: a
+small one can still be promoted to registers there (AMD) or kept out of the stack frame
+(ptxas), and nothing but the source line ties an alloca to a machine access.
 """
 function kernel_ir_mix(backend::KA.Backend, ck::CompiledKernel; target = nothing)
     _require(backend, :ir_mix, :kernel_ir_mix)
@@ -960,6 +975,7 @@ end
 Backend hook (`:ir_mix`, required of every GPU backend): the optimized LLVM IR of `ck`'s
 GPUCompiler job for `target`, walked with the LLVM.jl-based `_ir_counts` helper into
 `functions::Dict{String, IRCounts}`, with `_ir_allocas` into `allocas::Vector{IRAlloca}`
-(optional: an empty list when absent), plus the `isa` string the job compiled for."""
+(optional: `IRMix.allocas` is `missing` when the hook returns none), plus the `isa` string the
+job compiled for."""
 backend_kernel_ir_counts(b::KA.Backend, ck::CompiledKernel, target) =
     throw(BackendUnsupported(b, :ir_mix, :kernel_ir_mix))

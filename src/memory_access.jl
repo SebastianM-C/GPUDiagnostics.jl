@@ -88,8 +88,9 @@ const SourceFrame = NamedTuple{(:file, :line), Tuple{String, Int}}
 
 One memory instruction of a kernel's machine code, as listed in `InstructionMix.accesses`:
 `opcode`, `space` (one of [`MEMORY_SPACES`](@ref)), `op` (`:load`, `:store`, `:atomic`),
-`bytes` (access width per lane), `spill` (the register allocator emitted it as a spill or
-refill), `block` (label of its basic block), `hot_loop` (whether it lies in the mix's hot loop),
+`bytes` (access width per lane, from the mnemonic: nominal for AMD `image_*` and `tbuffer_*`,
+whose width depends on the mask and the resource format), `spill` (the register allocator
+emitted it as a spill or refill), `block` (label of its basic block), `hot_loop` (whether it lies in the mix's hot loop),
 `stack` (its source stack, innermost first; empty when the listing carries no line
 information for it), and where it sits in the listing:
 
@@ -98,14 +99,17 @@ information for it), and where it sits in the listing:
   one code section, so within a kernel the offset identifies the instruction (the listing of
   a module with several kernels would restart it per kernel; the package compiles one kernel
   per module). It is the address a profiler reports for the instruction minus the address of
-  the kernel's first one. `missing` for AMD, whose listing is assembly text without addresses;
+  the kernel's first one. `missing` for AMD, whose listing is assembly text without addresses,
+  and for an access outside the kernel's own code section when a listing gives the callees
+  sections of their own (the printed offsets restart there);
 - `function_name` — the function of the listing the instruction belongs to: the kernel's entry
   function, or a device function that was not inlined (`gpu_report_exception`, a `julia_…`
   callee), named as `ptxas --verbose` and the LLVM IR name it. Julia numbers a callee per
   compilation (`julia_f_2703`, `julia_f_3991`), so compare such names without the suffix.
 
 Instructions in AMD atomic-expansion fallback blocks are not listed (see `atomic_fallback` in
-[`MIX_CLASSES`](@ref)).
+[`MIX_CLASSES`](@ref)): that assumes the atomic's pointer is device memory, as it is for a
+kernel's arrays. An atomic on a pointer that is private or LDS at run time executes them.
 """
 struct MemoryAccess
     opcode::String
@@ -177,6 +181,7 @@ function _sass_width(op::AbstractString)
         return 4 * (n in (2, 4) ? n : 1)
     end
     for t in Iterators.drop(toks, 1)
+        t == "256" && return 32
         t == "128" && return 16
         t in ("64", "F64", "U64", "S64") && return 8
         t in ("U16", "S16") && return 2
@@ -216,13 +221,14 @@ function _amd_width(op::AbstractString)
     return w
 end
 
-function _amd_access(op::AbstractString, rest::AbstractString, stack)
+function _amd_access(op::AbstractString, rest::AbstractString, stack; buffer_scratch::Bool = true)
     spill = occursin(_AMD_SPILL_TAG, rest)
     operands = split(rest, ';'; limit = 2)[1]
     space = if startswith(op, "scratch_")
         :local
     elseif startswith(op, "buffer_")
-        spill || occursin(_AMD_SCRATCH_BUFFER, operands) ? :local : :global
+        # a target with architected flat scratch never addresses scratch through a buffer
+        spill || (buffer_scratch && occursin(_AMD_SCRATCH_BUFFER, operands)) ? :local : :global
     elseif startswith(op, "global_") || startswith(op, "image_") || startswith(op, "tbuffer_")
         :global
     elseif startswith(op, "flat_")
@@ -249,13 +255,16 @@ end
 
 # `.loc 14 7 0 is_stmt 1 ; /k.jl:25 @[ ntuple.jl:68 @[ … ] ]` — the comment is the inlining
 # chain, innermost first. Line 0 is compiler-generated code: no source line.
-const _AMD_LOC = r"^\s*\.loc\s+\d+\s+(\d+)\s+\d+[^;]*(?:;\s*(.*))?$"
-function _amd_loc_stack(line_no::Int, comment)
+const _AMD_LOC = r"^\s*\.loc\s+(\d+)\s+(\d+)\s+\d+[^;]*(?:;\s*(.*))?$"
+# `.file 3 "/dir" "k.jl"` / `.file 3 "/src/k.jl"`: the file table a `.loc` without a comment refers to
+const _AMD_FILE = r"^\s*\.file\s+(\d+)\s+(?:\"([^\"]*)\"\s+)?\"([^\"]*)\""
+function _amd_loc_stack(line_no::Int, comment, file = nothing)
     line_no == 0 && return SourceFrame[]
-    comment === nothing && return SourceFrame[]
+    # without the printer's comment only the instruction's own file and line are known
+    comment === nothing && return file === nothing ? SourceFrame[] : [SourceFrame((String(file), line_no))]
     frames = SourceFrame[]
     for part in split(comment, "@[")
-        s = strip(replace(part, ']' => ' '))
+        s = strip(replace(part, r"[\s\]]+$" => ""))        # the closing brackets of the chain, not brackets in a path
         m = match(r"^(.*?):(\d+)(?::\d+)?$", s)
         m === nothing && continue
         push!(frames, SourceFrame((String(m[1]), parse(Int, m[2]))))
@@ -330,7 +339,9 @@ vector of named tuples (a Tables.jl table), ordered by hot-loop accesses, then b
 answers "which lines put data in local memory, and is it spills or a private array": a site
 whose accesses are all spills is where the register allocator ran out (the line names the use
 of a spilled value, which is near, not at, the cause); a site without spills is a private
-array or stack slot, and [`IRAlloca`](@ref) in `kernel_ir_mix(…).allocas` says which one and why.
+array or stack slot, and [`IRAlloca`](@ref) in `kernel_ir_mix(…).allocas` lists the candidates
+and why each stayed in memory. Only the source line connects an alloca to a machine access:
+two arrays used on one line are not told apart.
 When an alloca `escapes` to a device function, that function reads it through generic accesses,
 which are local traffic too. `spaces = (:local, :generic)` lists the generic accesses next to
 the local ones; it does not tell which of them go to the escaped array.
@@ -344,7 +355,7 @@ mix's `memory` counts. `functions = !is_exception_helper` drops the code of the 
 (see [`is_exception_helper`](@ref)), which never runs in a correct kernel.
 """
 function memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop::Bool = false, functions = Returns(true))
-    spaces = Tuple(Symbol.(spaces))
+    spaces = spaces isa Union{Symbol, AbstractString} ? (Symbol(spaces),) : Tuple(Symbol.(spaces))
     all(s -> s in MEMORY_SPACES, spaces) || throw(ArgumentError("spaces must be among $(MEMORY_SPACES), got $spaces"))
     groups = Dict{String, Vector{MemoryAccess}}()
     order = String[]
@@ -365,8 +376,9 @@ function memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop::Boo
             accesses = length(as), loads = count(a -> a.op === :load, as), stores = count(a -> a.op === :store, as),
             atomics = count(a -> a.op === :atomic, as), spills = count(a -> a.spill, as),
             bytes = sum(a -> a.op === :atomic ? 0 : a.bytes, as), hot_loop = count(a -> a.hot_loop, as),
-            spaces = unique!([a.space for a in as]), opcodes = unique!([a.opcode for a in as]), stack = first(as).stack)
+            spaces = unique!([a.space for a in as]), opcodes = unique!([a.opcode for a in as]), stack = copy(first(as).stack))
     end
+    isempty(rows) && return NamedTuple[]      # still a (rowless) Tables.jl table
     sort!(rows; by = r -> (-r.hot_loop, -r.accesses))
     return rows
 end
@@ -439,6 +451,10 @@ function _ir_stack(L::Module, inst)
             len = Ref{Cuint}(0)
             p = API.LLVMDIFileGetFilename(file, len)
             p == C_NULL || (name = unsafe_string(convert(Ptr{UInt8}, p), len[]))
+            # a relative file name with a real directory: Julia's own files have "." and stay bare
+            p = API.LLVMDIFileGetDirectory(file, len)
+            dir = p == C_NULL ? "" : unsafe_string(convert(Ptr{UInt8}, p), len[])
+            isabspath(name) || dir in ("", ".") || (name = joinpath(dir, name))
         end
         push!(frames, SourceFrame((name, line)))
         loc = API.LLVMDILocationGetInlinedAt(loc)
@@ -469,13 +485,22 @@ function _ir_allocas(L::Module, mod)
             L.opcode(inst) == API.LLVMAlloca || continue
             ty = isdefined(L, :allocated_type) ? L.allocated_type(inst) : L.LLVMType(API.LLVMGetAllocatedType(inst))
             n = first(L.operands(inst))
-            bytes = n isa L.ConstantInt ? Int(API.LLVMABISizeOfType(dl, ty)) * Int(convert(Int, n)) : missing
+            bytes = if n isa L.ConstantInt      # the element count is unsigned; a product that overflows is unknown
+                count = API.LLVMConstIntGetZExtValue(n)
+                size, overflow = Base.Checked.mul_with_overflow(UInt64(API.LLVMABISizeOfType(dl, ty)), UInt64(count))
+                overflow || size > typemax(Int) ? missing : Int(size)
+            else
+                missing
+            end
             loads = stores = atomics = memcpys = dyn_loads = dyn_stores = 0
             escapes = String[]
             sites = NamedTuple{(:op, :dynamic, :stack), Tuple{Symbol, Bool, Vector{SourceFrame}}}[]
             seen = Set{UInt}()                       # pointers derived from the alloca
             visited = Set{Tuple{UInt, UInt}}()       # (user, pointer): a user is examined once per pointer, whatever its operand count
-            counted = Set{UInt}()                    # block operations, once per call (source and destination may both derive from the alloca)
+            # block operations and calls: one site per instruction, through a run-time offset if any of
+            # the pointers that reach it is (source and destination may both derive from the alloca)
+            pending = Dict{UInt, Tuple{Symbol, Bool, Any}}()
+            pend!(u, op, dynamic) = (k = UInt(_ref(u)); pending[k] = (op, dynamic || get(pending, k, (op, false, u))[2], u))
             site(op, dynamic, u) = push!(sites, (; op, dynamic, stack = _ir_stack(L, u)))
             work = Tuple{Any, Bool}[(inst, false)]
             while !isempty(work)
@@ -523,13 +548,10 @@ function _ir_allocas(L::Module, mod)
                                 startswith(name, "llvm.dbg.") || startswith(name, "llvm.invariant.")
                             continue
                         elseif any(p -> startswith(name, p), memops)
-                            ukey in counted && continue
-                            push!(counted, ukey)
-                            memcpys += 1
-                            site(:memcpy, dynamic, u)
+                            pend!(u, :memcpy, dynamic)
                         else
                             push!(escapes, name)
-                            site(:call, dynamic, u)
+                            pend!(u, :call, dynamic)
                         end
                     elseif op == API.LLVMPtrToInt
                         push!(escapes, "ptrtoint")
@@ -539,6 +561,10 @@ function _ir_allocas(L::Module, mod)
                         push!(escapes, lowercase(string(op)))
                     end
                 end
+            end
+            for (op, dynamic, u) in sort!(collect(values(pending)); by = x -> UInt(_ref(x[3])))
+                op === :memcpy && (memcpys += 1)
+                site(op, dynamic, u)
             end
             unique!(escapes)
             reasons = Symbol[]

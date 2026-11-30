@@ -99,15 +99,17 @@ by hand that no fixture covers; an LDS promotion shows up as `shared_mem_bytes` 
 
 ## Limits
 
-- **Static counts are code, not execution.** The hot loop's breakdown is one pass through the loop
-  (nested loops counted once); the whole-kernel counts include cold paths. A share of static
+- **Static counts are code, not execution.** The hot loop's breakdown is the code of the loop
+  (nested loops counted once, both sides of a branch included); the whole-kernel counts include
+  cold paths. A share of static
   instructions is not the share of executed ones: cold exception code dilutes it and loops
   concentrate it (`functions = !is_exception_helper` removes the exception functions, not the
   cold branches inside the kernel). Use the static view to classify and locate, and hardware
   counters for how much.
 - **No tag is not the same as no spill.** `spill_*` is zero for a listing without tags, whether the
   kernel has no spills or the disassembler printed no annotations. On NVIDIA, a non-zero
-  `spill_store_bytes` from `kernel_resources` next to a zero here means the tags are missing.
+  `spill_store_bytes` from `kernel_resources` next to a zero here suggests the tags are missing
+  (the two come from separate compilations, see the next item).
 - **The ptxas figures and the listing are two compilations.** `kernel_resources` assembles
   regenerated PTX with ptxas's default options, the listing disassembles the kernel as CUDA.jl
   builds it. They agreed on the hardware suite's kernels; a kernel built with other assembler
@@ -137,16 +139,22 @@ by hand that no fixture covers; an LDS promotion shows up as `shared_mem_bytes` 
 - **Generic is what the ISA says.** SASS `LD`/`ST`/`ATOM`/`RED` are generic-address operations per the
   SASS documentation, AMD `flat_*` likewise; ptxas's predicated-off padding (`@!PT LDS RZ, [RZ]`) is
   not counted as an access.
-- **Constant and argument loads are not in the breakdown.** The scalar and constant-bank loads
-  (`LDC`, `ULDC`, AMD `s_load_*`: kernel arguments and constants) are the mix's `smem` class and
-  have no address space here.
+- **Scalar and constant loads are not in the breakdown.** `LDC`, `ULDC` and AMD `s_load_*` (kernel
+  arguments, constants, and on AMD also a load from global memory that every lane shares) are the
+  mix's `smem` class and have no address space here. Neither have a few rare operations: AMD
+  `ds_append` / `ds_consume`, the LDS side of `global_load_lds_*`, NVIDIA's tensor-memory
+  accelerator loads and stores.
+- **The AMD atomic fallback paths are left out.** For an atomic on a generic pointer LLVM emits a
+  private and a shared path next to the global one. The breakdown assumes the pointer is device
+  memory, as a kernel's arrays are, and does not list those paths.
 
 ## Measured counterpart
 
 The static breakdown says what each access is and where it comes from, not how often it runs.
 That is a counter question: Nsight Compute counts executed local loads and stores
 (`smsp__sass_inst_executed_op_local_ld` / `_st`) and executed spill instructions
-(`sass__inst_executed_register_spilling`), collected with `hw_counter_command(...; metrics = [...])`
+(`sass__inst_executed_register_spilling`: local and shared spills together, where `spill_*`
+here are the local ones), collected with `hw_counter_command(...; metrics = [...])`
 (see [Hardware counters](hw_counters.md)). The counter definitions of rocprofv3
 (`counter_defs.yaml` of rocprofiler-sdk in ROCm 7.0 and 7.2) list no scratch or spill counter
 for gfx942, gfx950 or gfx1100; that was read from the definitions, not checked on hardware.

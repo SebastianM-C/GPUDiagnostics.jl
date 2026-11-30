@@ -41,7 +41,8 @@ end
     @test mixes[2].memory.spill_store_bytes == ptxas_spills(capped, "store")
     @test mixes[2].memory.spill_load_bytes == ptxas_spills(capped, "load")
     # every access has its offset in the kernel's code, and names the function it is in
-    @test allunique(a.offset for a in mixes[2].accesses) && all(a -> !isempty(a.function_name), mixes[2].accesses)
+    @test all(a -> !ismissing(a.offset), mixes[2].accesses) && allunique(a.offset for a in mixes[2].accesses)
+    @test all(a -> !isempty(a.function_name), mixes[2].accesses)
     for r in (free, capped)
         @test r.isa["ptxas_registers"] == r.registers && r.isa["ptxas_matches_attributes"] === true
     end

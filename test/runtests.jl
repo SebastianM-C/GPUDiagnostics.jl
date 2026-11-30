@@ -469,7 +469,20 @@ end
             32 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
         ptxas info    : Used 8 registers, used 0 barriers
         """)
-        @test (two["stack_frame_bytes"], two["ptxas_registers"], two["callee_spill_store_bytes"]) == (16, 4, 0) && !haskey(two, "ptxas_functions")
+        @test (two["stack_frame_bytes"], two["ptxas_registers"]) == (16, 4)
+        # ... and with several entries, which of them calls a device function is not known: no callee keys
+        @test !haskey(two, "ptxas_functions") && !haskey(two, "callee_spill_store_bytes")
+        between = _parse_ptxas_verbose("""
+        ptxas info    : Compiling entry function 'unrelated' for 'sm_89'
+        ptxas info    : Function properties for unrelated
+            0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+        ptxas info    : Function properties for helper
+            64 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+        ptxas info    : Compiling entry function 'caller' for 'sm_89'
+        ptxas info    : Function properties for caller
+            16 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+        """)
+        @test between["stack_frame_bytes"] == 0 && !haskey(between, "callee_stack_frame_bytes_max") && !haskey(between, "ptxas_functions")
         # a function named without its figures (a log cut short): no callee totals, not zeros
         cut = _parse_ptxas_verbose("""
         ptxas info    : Compiling entry function 'k' for 'sm_89'
@@ -979,6 +992,14 @@ end
         # widths: the `d16` suffix names the destination half, an ldmatrix moves one register per matrix
         @test GPUDiagnostics._amd_width("global_load_ubyte_d16") == 1 && GPUDiagnostics._amd_width("global_load_short_d16_hi") == 2
         @test GPUDiagnostics._sass_width("LDSM.16.M88.4") == 16 && GPUDiagnostics._sass_width("LDSM.16.M88") == 4
+        @test GPUDiagnostics._sass_width("LDG.E.ENL2.256") == 32 && GPUDiagnostics._sass_width("STG.E.128") == 16
+        # a buffer access through s[0:3] is scratch only on a target that addresses scratch through a buffer
+        through_buffer(target) = only(instruction_mix("\t.amdgcn_target \"amdgcn-amd-amdhsa-unknown-$target\"\nk:\n\tbuffer_load_dword v1, v0, s[0:3], 0 offen\n\ts_endpgm\n", :amd).accesses).space
+        @test through_buffer("gfx90a") === :local && through_buffer("gfx942") === :global && through_buffer("gfx1100") === :global
+        # a `.loc` without the printer's comment still names its file through the `.file` table
+        bare = instruction_mix("\t.file 2 \"/src\" \"k.jl\"\nk:\n\t.loc 2 8 2\n\tscratch_load_dword v1, off, s32\n\ts_endpgm\n", :amd)
+        @test only(bare.accesses).stack == [(file = "/src/k.jl", line = 8)]
+        @test GPUDiagnostics._amd_loc_stack(25, "/src/[gen]/k.jl:25 @[ /src/k.jl:22 ]") == [(file = "/src/[gen]/k.jl", line = 25), (file = "/src/k.jl", line = 22)]
         # image and typed-buffer accesses are device memory
         img = GPUDiagnostics._amd_access("image_load", " v[0:3], v[4:5], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D", SourceFrame[])
         tbuf = GPUDiagnostics._amd_access("tbuffer_store_format_xyzw", " v[0:3], v4, s[0:3], 0 format:[BUF_FMT_32_FLOAT] idxen", SourceFrame[])
@@ -1018,6 +1039,22 @@ end
         /*0030*/ RET.REL.NODEC R20 `(_Z1av) ;
         """, :nvidia)
         @test leak.accesses[1].stack == [(file = "/b.jl", line = 42)] && isempty(leak.accesses[2].stack)
+        # a listing that gives a callee a code section of its own restarts the offsets there: unknown, not reused
+        apart = instruction_mix(raw"""
+        .text._Z1kv:
+        /*0000*/ STL [R1], R8 ;
+        /*0010*/ EXIT ;
+        .text.helper:
+        /*0000*/ LDL R5, [R1] ;
+        /*0010*/ RET.REL.NODEC R20 `(_Z1kv) ;
+        """, :nvidia)
+        @test apart.accesses[1].offset == 0 && ismissing(apart.accesses[2].offset) && apart.accesses[2].function_name == "helper"
+        # the site table: one space as a symbol, a rowless table when nothing matches, rows that own their stack
+        @test memory_sites(pr; spaces = :global) == memory_sites(pr; spaces = (:global,))
+        nothing_shared = memory_sites(pr; spaces = :shared)
+        @test isempty(nothing_shared) && nothing_shared isa Vector{NamedTuple} && GPUDiagnostics.Tables.istable(nothing_shared)
+        empty!(first(memory_sites(pr)).stack)
+        @test !isempty(first(memory_sites(pr)).stack) && pr.line_info
 
         # line tables: nvdisasm's inlining chain and the AMDGPU printer's `.loc` comments, innermost first
         lined = instruction_mix("""
@@ -1148,6 +1185,30 @@ end
         @test r["s"].stores == 1 && r["s"].escapes == ["store"]
         @test r["d"].loads == 1 && r["d"].dynamic_loads == 0 && isempty(r["d"].reasons)
         @test r["e"].escapes == ["reader"] && [x.op for x in r["e"].sites] == [:call]
+        # sizes (the count is unsigned, an overflowing product or a run-time count is unknown) and one site
+        # per block operation or call, through a run-time offset if any pointer reaching it is
+        more = LLVM.Context() do ctx
+            GPUDiagnostics._ir_allocas(LLVM, parse(LLVM.Module, """
+            declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
+            declare void @two(ptr, ptr)
+            define void @f(i64 %i, i64 %n) {
+              %a = alloca [8 x i64]
+              %b = alloca [8 x i64]
+              %one = alloca i32, i1 true
+              %big = alloca i32, i64 4611686018427387904
+              %vla = alloca i32, i64 %n
+              %g = getelementptr i64, ptr %a, i64 %i
+              call void @llvm.memmove.p0.p0.i64(ptr %a, ptr %g, i64 8, i1 false)
+              %h = getelementptr [8 x i64], ptr %b, i64 0, i64 1
+              call void @two(ptr %b, ptr %h)
+              ret void
+            }
+            """))
+        end
+        q = Dict(a.name => a for a in more)
+        @test q["a"].memcpys == 1 && q["a"].reasons == [:dynamic_index, :memcpy] && only(q["a"].sites).dynamic
+        @test q["b"].escapes == ["two"] && [x.op for x in q["b"].sites] == [:call]
+        @test q["one"].bytes == 4 && ismissing(q["big"].bytes) && ismissing(q["vla"].bytes)
         # report layer: unknown is not zero
         dh = diagnostics_dict(IRMix("sm_89", 0, 0, counts, Dict("k" => counts), hand); prefix = "kernel_ir_")
         @test dh["kernel_ir_allocas"] == 4 && dh["kernel_ir_alloca_bytes"] == 8 + 16 + 16 + 8

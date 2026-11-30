@@ -341,6 +341,7 @@ const _PtxasFunction = NamedTuple{(:name, :entry, :stack_frame_bytes, :spill_sto
 function _parse_ptxas_verbose(log::AbstractString)
     info = Dict{String, Any}()
     entry = nothing          # the first entry ptxas compiles: the kernel
+    entries = 1              # entries in the log: with several, which one calls a device function is not known
     compiling = nothing      # the entry whose compilation the current lines belong to
     current = nothing
     others = String[]
@@ -349,7 +350,7 @@ function _parse_ptxas_verbose(log::AbstractString)
         m = match(r"Compiling entry function '([^']+)'", line)
         if m !== nothing
             compiling = m[1]
-            entry === nothing && (entry = compiling)
+            entry === nothing ? (entry = compiling) : (entries += 1)
             current = nothing
             continue
         end
@@ -383,8 +384,11 @@ function _parse_ptxas_verbose(log::AbstractString)
     callees = filter(f -> !f.entry, funcs)
     # totals over the callees only when every function ptxas named also got its figures: a log cut
     # short would otherwise read as callees without spills
-    isempty(funcs) || length(callees) != length(others) || merge!(info, _ptxas_callee_figures(callees))
-    isempty(others) || (info["ptxas_functions"] = others)   # the entry name itself is mangled noise
+    # ... and only for a log with one entry (the package compiles one kernel per module): with
+    # several, a device function printed between them cannot be given to one of them
+    complete = !isempty(funcs) && length(callees) == length(others) && entries == 1
+    complete && merge!(info, _ptxas_callee_figures(callees))
+    isempty(others) || entries > 1 || (info["ptxas_functions"] = others)   # the entry name itself is mangled noise
     return info
 end
 

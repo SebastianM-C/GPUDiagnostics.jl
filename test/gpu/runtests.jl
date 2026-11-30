@@ -191,7 +191,10 @@ const PRIVATE_READ_LINE = findfirst(l -> occursin("GPUDIAG_PRIVATE_" * "READ", l
         # the same kernel cross-compiled keeps its line tables
         ct = m.target == cross_target ? alt_cross_target : cross_target
         mx = kernel_instruction_mix(backend, pck; target = ct, ir = false)
-        @test mx.line_info && mx.hot_loop.memory.local_load > 0
+        @test mx.hot_loop.memory.local_load > 0
+        # ... on the local accesses themselves, in the loop: the read is still filed under its line
+        hx = memory_sites(mx; hot_loop = true)
+        @test !isempty(hx) && hx[1].line == PRIVATE_READ_LINE
         @info "memory traffic" sites = memory_sites(m) alloca = a
     end
 
