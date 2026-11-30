@@ -178,8 +178,8 @@ end
 # ---- KernelTimes: under their own stem `times_` (so that they do not collide with LaunchTimer's
 # keys under one prefix): the block's figures, then one vector per scalar row field, in row order.
 # The per-row block-size vectors are not written: a dict value is a scalar or a vector of scalars.
-const _KERNEL_TIMES_BLOCK_KEYS = (:wall_s, :busy_s, :kernel_s, :overlap_s, :outside_s, :launches)
-const _KERNEL_TIMES_ROW_KEYS = (:name, :signature, :device, :matched, :launches, :total_s, :median_s, :min_s, :max_s, :share)
+const _KERNEL_TIMES_BLOCK_KEYS = (:wall_s, :busy_s, :kernel_s, :overlap_s, :outside_s, :launches, :status, :reason, :detail)
+const _KERNEL_TIMES_ROW_KEYS = (:entry, :name, :signature, :device, :matched, :launches, :total_s, :median_s, :min_s, :max_s, :share)
 function diagnostics_dict(t::KernelTimes; prefix::AbstractString = "")
     d = _newdict()
     for k in _KERNEL_TIMES_BLOCK_KEYS

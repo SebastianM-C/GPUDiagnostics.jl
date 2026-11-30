@@ -57,10 +57,12 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
   (CUDA) fills `ck.launches`; check `ck.recording.status` first: `:not_recorded` (with `reason`) means NO
   launches, never a partial list. Other tasks' launches during `f` are in it. It steps aside under Nsight
   Compute and inside `CUDA.@profile`; inside `f`, `CUDA.code_sass` / `@device_code_sass` / `CUDA.@metrics` /
-  `CUDA.@sample` throw, and `CUDA.@profile` is not supported: on the same task it takes the records (`:records_missing`), on
-  another task it waits until the recording ends (never make `f` wait for it). `:teardown_failed` stops all
+  `CUDA.@sample` throw, and `CUDA.@profile` is not supported: on the same task it takes the recording's buffer
+  (`:buffers_unreturned`, 4 MiB left allocated each time), on another task it waits until the recording ends (never
+  make `f` wait for such a task: it deadlocks). `:teardown_failed` stops all
   later recordings in the process. It synchronizes the block's contexts before returning. For code with no
-  kernel of its own (library calls) use `kernel_times(f, b)`: `compiled_kernels` then returns no entry. Under
+  kernel of its own (library calls) use `kernel_times(f, b)`: `compiled_kernels` then returns no entry, and a
+  recording that did not happen comes back as a table with no rows and `t.status` / `t.reason`. Under
   Nsight Compute take the block size from the collection: `kernel_resources(b, ck; block_size =
   Int(hc.dispatches[i].resources["workgroup_size"]))`.
 - **Static counts are code, not execution.** `kernel_instruction_mix(...).total` includes cold

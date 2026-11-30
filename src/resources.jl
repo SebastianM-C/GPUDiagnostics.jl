@@ -218,43 +218,52 @@ duration, stream, device) and the shared `recording` ([`LaunchRecording`](@ref))
 CUPTI's activity tracing in the process for the extent of `f`, with a callback on every kernel
 launch, and then:
 
-- before `f`, it steps aside (runs `f` once, unrecorded, and says why) when a profiler is attached
-  ([`profiler_attached`](@ref): Nsight Compute holds CUPTI for itself), when CUDA.jl's own CUPTI
-  tracing is active (inside `CUDA.@profile`), when another recording with launches is active, or
-  when CUPTI refuses to start;
-- after `f`, it synchronizes every CUDA context the block launched in, so the call returns only
-  once every kernel of the block has finished, and an asynchronous kernel error surfaces here;
+- before `f`, it steps aside (runs `f` once, unrecorded, and says why; it never throws there) when a
+  profiler is attached ([`profiler_attached`](@ref): Nsight Compute holds CUPTI for itself), when
+  CUDA.jl's own CUPTI tracing is active (inside `CUDA.@profile`), when another recording with launches
+  is active, or when CUPTI refuses to start or starting it throws;
+- after `f`, it synchronizes every CUDA context the block launched in that CUDA.jl still holds (the
+  active primary contexts and the current one), so the call returns only once those kernels have
+  finished, and an asynchronous kernel error surfaces here. A context the block destroyed, or one
+  CUDA.jl does not hold, is not waited for and its handle is not used again (the detail says so);
 - each record is joined to the function that was launched through the correlation id of the launch
   callback. As a check that the records and the callbacks were read sanely, a record joined to a
-  recorded kernel must carry that kernel's name, and a record joined to another function must not
-  carry the name of a recorded kernel; names are not unique, so this does not prove which function
-  ran. Any dropped record, launch without a record, record of a recorded kernel without a launch,
-  failed check or interval outside the block makes the whole recording `:not_recorded`, with a
-  warning and the reason in `recording`: never a partial list. Launches of functions no entry holds
-  (vendor library kernels) are listed in `recording.unmatched` under the name in their record.
+  recorded kernel must carry the runtime's name of that kernel's function; names are not unique, so
+  this does not prove which function ran. A record joined to a function no entry holds is listed in
+  `recording.unmatched` under the name in its record, whatever that name is. Any dropped record,
+  buffer that did not come back, launch without a record, record of a recorded kernel without a
+  launch callback, failed check or interval outside the block makes the whole recording
+  `:not_recorded`, with a warning and the reason in `recording`: never a partial list.
 
 The recording is process-wide: launches other tasks make while `f` runs are in it too, attributed
 to the recorded kernel they launched (when `f` looked it up) or listed in `unmatched`, and the
-recording's wall and busy time are the process's during `f`. Launches through an API the launch
-callback does not follow (a CUDA graph) are not followed: their records come without a callback, and
-the contexts only they launched in are not waited for. When `f` looked up no kernel, or `pattern`
-keeps no entry, the result is empty and its recording cannot be reached from it:
+recording's wall and busy time are the process's during `f`. Its window closes when `f` returns: a
+launch by another task while the recording starts, or after `f` returned, is neither counted nor in
+the result. A kernel launched before the block is not in it, even when it runs into the block. A
+launch call that fails inside `f` (and that `f` catches) makes the recording `:records_missing`: the
+callback counted the call, and no kernel ran. Launches through an API the launch callback does not
+follow (a CUDA graph) are not followed: their records come without a callback, and the contexts only
+they launched in are not waited for. The join relies on CUPTI giving a kernel record the correlation
+id of its launch call with only the kernel activity enabled; the hardware suite checks that on the
+toolkits named in the resource report docs, and the name check guards it. When `f` looked up no
+kernel, or `pattern` keeps no entry, the result is empty and its recording cannot be reached from it:
 [`kernel_times`](@ref)`(f, backend)` returns the recording's table in every case.
 
 It is off by default ([`LAUNCHES_DEFAULT`](@ref)): nothing can detect beforehand that code inside
 the block uses CUPTI itself (`CUDA.code_sass` or `CUDA.@device_code_sass` inside `f` then throws
-`CUPTIError` code 39 in that code), or that another CUPTI client in the process loses its records
-while the recording runs. The recording holds CUDA.jl's CUPTI lock for its extent, and a
-`CUDA.@profile` inside `f` is not supported: on the same task it runs and takes the records (the
-recording is then `:records_missing`, and its buffers stay allocated), on another task it waits until
-the recording ends (so `f` must not wait for it); a later recording is not affected. `CUDA.@metrics`
-or `CUDA.@sample` inside `f` throw. A recording that registered CUPTI's
-buffer callbacks, also one CUPTI then refused, leaves them registered (CUPTI cannot remove them) and
-inert: a later client of CUPTI's activity API that registers none of its own gets no buffers (CUDA.jl
-registers its own). A failed stop leaves the buffers allocated, and every later recording in the
-process steps aside (`:teardown_failed`). Its cost and its effect on the kernels are measured in the
-resource report docs. Under Nsight Compute nothing is recorded; take the block size of the same launch
-from the collection instead."""
+`CUPTIError` code 39 in that code), or that another client of CUPTI's activity API is active. The
+recording replaces that client's buffer callbacks, takes the records CUPTI still held for it,
+disables the kernel activity kind when it stops, and leaves this package's buffer callbacks
+registered (CUPTI cannot remove them; without a recording they hand out no buffer), so that client
+can lose its records also after the call returned. CUDA.jl registers its own callbacks each time it
+traces. The recording holds CUDA.jl's CUPTI lock for its extent, and a `CUDA.@profile` inside `f` is
+not supported: on the same task it runs and takes the recording's buffer (the recording is then
+`:buffers_unreturned`, and that 4 MiB buffer stays allocated, each time this happens); on another
+task it waits until the recording ends, so an `f` that waits for such a task never finishes. A later
+recording is not affected. `CUDA.@metrics` or `CUDA.@sample` inside `f` throw. A failed stop leaves
+the buffers allocated, and every later recording in the process steps aside (`:teardown_failed`). Its
+cost and its effect on the kernels are measured in the resource report docs. Under Nsight Compute
+nothing is recorded; take the block size of the same launch from the collection instead."""
 function compiled_kernels(f, backend::KA.Backend; pattern::Union{Regex, AbstractString, Nothing} = nothing,
         launches::Bool = LAUNCHES_DEFAULT)
     _require(backend, :kernel_inventory, :compiled_kernels)
@@ -366,12 +375,14 @@ kernel that passes no `workgroupsize` (the launch the backend tunes), with the o
 KernelAbstractions' own launch geometry with the backend's tuning (CUDA.jl's and AMDGPU.jl's
 `launch_threads`). With an `ndrange` and recorded launches, the prediction is used: the caller asked
 for that launch. An `ndrange` that would launch another specialization of the kernel (another number
-of dimensions, or another launch mode) throws an `ArgumentError`; so does an invalid `ndrange` (not
-integers, an empty dimension), also next to `block_size`. A static workgroup size wins over it. The
-prediction replays non-exported functions of KernelAbstractions' launch path, so it is made only with
-the versions it was checked against (`GPUDiagnostics._KA_GEOMETRY_CHECKED`, 0.10.7 to 0.10.9; see the
-resource report docs for what ran with which); with another version, or on a backend without it, the
-`ndrange` is not used and a warning says so.
+of dimensions, or another launch mode), or that KernelAbstractions refuses (a kernel built with a static
+`ndrange`), throws an `ArgumentError`; so does an invalid `ndrange` (not integers, an empty dimension, a
+dimension that does not fit an `Int`), also next to `block_size`. A static workgroup size wins over it.
+The prediction replays non-exported functions of KernelAbstractions' launch path and of the vendor
+package's tuning, so it is made only with the exact released versions it was checked against:
+KernelAbstractions 0.10.7, 0.10.8 or 0.10.9, with CUDA.jl 6.5.1 or AMDGPU.jl 2.12.0 or 2.13.1
+(`GPUDiagnostics._prediction_checked`; see the resource report docs for what ran with which). With
+another version, or on a backend without it, the `ndrange` is not used and a warning says so.
 
 The `f` form maps [`compiled_kernels`](@ref)`(f, backend; pattern)` through the report
 (possibly empty); running `f` launches whatever `f` launches. The report itself launches
@@ -391,9 +402,9 @@ function kernel_resources(backend::KA.Backend, ck::CompiledKernel;
         suggested = () -> supports(backend, Val(:occupancy)) ? backend_suggested_block_size(backend, ck.kernel) : nothing))
     # an `ndrange` the report could not use is said, not dropped: the caller asked for that launch
     nd === nothing || source in (:given, :static, :predicted) ||
-        @warn "kernel_resources: the ndrange was not used, the block size is $source. No prediction on this backend with " *
-            "KernelAbstractions $(something(pkgversion(KA), "of an unknown version")) (checked: " *
-            "$(_KA_GEOMETRY_CHECKED[1]) to $(_KA_GEOMETRY_CHECKED[2]))"
+        @warn "kernel_resources: the ndrange was not used, the block size is $source. No prediction on this backend, " *
+            "or not with these versions: KernelAbstractions $(something(pkgversion(KA), "of an unknown version")) and the " *
+            "vendor package loaded (checked: $(_checked_versions_text()))"
     attrs = map(_reported, backend_kernel_attributes(backend, ck.kernel))   # registers, local/shared/const bytes, max threads
     isa = backend_kernel_isa_info(backend, ck)                              # vendor extras (may be empty)
     occupancy = if supports(backend, Val(:occupancy))
@@ -415,10 +426,11 @@ kernel_resources(f, backend::KA.Backend; pattern::Union{Regex, AbstractString, N
     [kernel_resources(backend, ck; kwargs...) for ck in compiled_kernels(f, backend; pattern)]
 
 function _ndrange_tuple(ndrange)
-    nd = ndrange isa Integer ? (Int(ndrange),) : ndrange isa Tuple && all(x -> x isa Integer, ndrange) ? Int.(ndrange) :
+    nd = ndrange isa Integer ? (ndrange,) : ndrange isa Tuple && all(x -> x isa Integer, ndrange) ? ndrange :
         throw(ArgumentError("kernel_resources: ndrange must be an integer or a tuple of integers, got $(repr(ndrange))"))
     all(>(0), nd) || throw(ArgumentError("kernel_resources: an ndrange with an empty dimension launches nothing, got $nd"))
-    return nd
+    all(<=(typemax(Int)), nd) || throw(ArgumentError("kernel_resources: every dimension of an ndrange must fit an Int, got $nd"))
+    return Int.(nd)
 end
 
 """    backend_suggested_block_size(backend, kernel) -> Union{Int, Nothing}
@@ -435,22 +447,30 @@ backend_suggested_block_size(::KA.Backend, kernel) = nothing
 Backend hook (`:resources`, optional): the threads per block a launch of `ck` over `ndrange`
 gets on `backend`, computed by the functions the backend's KernelAbstractions launch calls, not
 by a copy of their rules. The vendor extensions call `GPUDiagnostics._ka_launch_block_size` with
-their tuning function, inside the kernel's device scope. Throws an `ArgumentError` for an
+their tuning function and `checked = GPUDiagnostics._prediction_checked(vendor, version)`, inside the
+kernel's device scope. Throws an `ArgumentError` for an
 `ndrange` that would launch another specialization of the kernel. Default: `nothing` (no prediction)."""
 backend_predicted_block_size(::KA.Backend, ck, ndrange) = nothing
 
-# The KernelAbstractions versions the prediction below is made with. What ran: 0.10.9 with CUDA.jl,
+# The versions the prediction below is made with, an exact set of released versions of
+# KernelAbstractions and of the vendor package that holds the tuning function (CUDA.jl 6.5.1 pins
+# CUDACore 6.5.1, where `CUDAKernels.launch_threads` lives). What ran: 0.10.9 with CUDA.jl 6.5.1,
 # where the hardware suite holds this code against recorded launches, and with AMDGPU.jl 2.13.1 on an
 # MI350X, where it holds it against the launched workgroup; 0.10.7 with AMDGPU.jl 2.12.0 on an MI350X,
 # where an investigation script (not this code) matched the same rule. 0.10.8 has the same
 # `backend_launch.jl` and `launch.jl` and was not run. It replays non-exported functions of the launch
 # path, so another version gets no prediction until the hardware suite's sweep has passed with it (the
 # suite says so): a number that is silently wrong would be worse than none.
-const _KA_GEOMETRY_CHECKED = (v"0.10.7", v"0.10.9")
-function _ka_geometry_checked()
-    v = pkgversion(KA)
-    return v !== nothing && _KA_GEOMETRY_CHECKED[1] <= v <= _KA_GEOMETRY_CHECKED[2]
-end
+const _KA_GEOMETRY_CHECKED = (v"0.10.7", v"0.10.8", v"0.10.9")
+const _VENDOR_GEOMETRY_CHECKED = (; CUDA = (v"6.5.1",), AMDGPU = (v"2.12.0", v"2.13.1"))
+
+# Whether the prediction is made with this vendor package's version and this KernelAbstractions:
+# both in their sets, compared exactly (a prerelease or another patch is not in). Pure; each vendor
+# extension calls it with its package's version.
+_prediction_checked(vendor::Symbol, vendor_version, ka_version = pkgversion(KA)) =
+    ka_version in _KA_GEOMETRY_CHECKED && vendor_version in get(_VENDOR_GEOMETRY_CHECKED, vendor, ())
+_checked_versions_text() = "KernelAbstractions " * join(_KA_GEOMETRY_CHECKED, ", ") * "; " *
+    join(("$(k).jl " * join(v, ", ") for (k, v) in pairs(_VENDOR_GEOMETRY_CHECKED)), "; ")
 
 # The threads per block of a KernelAbstractions launch of the recorded kernel `ck` over `ndrange`
 # on `backend`, from the calls KernelAbstractions makes at a launch (`launch_tuple` and
@@ -460,8 +480,7 @@ end
 # the recorded signature (the `@kernel` function, a singleton, and the static or dynamic sizes of
 # its context type). Internals that moved in another KernelAbstractions version make this return
 # `nothing` rather than a guess.
-function _ka_launch_block_size(backend::KA.Backend, ck::CompiledKernel, ndrange::Tuple, threads;
-        checked::Bool = _ka_geometry_checked())
+function _ka_launch_block_size(backend::KA.Backend, ck::CompiledKernel, ndrange::Tuple, threads; checked::Bool)
     checked || return nothing    # internals of an unchecked version: neither its layout nor its calls are read
     try
         K = typeof(ck.kernel)
@@ -479,7 +498,12 @@ function _ka_launch_block_size(backend::KA.Backend, ck::CompiledKernel, ndrange:
         W <: KA.NDIteration.StaticSize && return prod(KA.NDIteration.get(W))
         obj = KA.Kernel{typeof(backend), W, S, F}(backend, F.instance)
         sized = KA.sizes_only(obj)
-        r, wgs, iterspace, _ = KA.launch_config(sized, ndrange, nothing)
+        r, wgs, iterspace, _ = try
+            KA.launch_config(sized, ndrange, nothing)
+        catch err   # KernelAbstractions refuses the range (a kernel built with a static ndrange): the caller's
+            err isa ErrorException || rethrow()
+            throw(ArgumentError("kernel_resources: KernelAbstractions refuses a launch of $(ck.name) over $ndrange: $(err.msg)"))
+        end
         launch = KA.select_launch(sized, wgs, iterspace)
         typeof(launch) === L || throw(ArgumentError("kernel_resources: a launch of $(ck.name) over $ndrange is a " *
             "$(typeof(launch)); the recorded kernel was compiled for a $L launch"))

@@ -6,7 +6,7 @@
 # launch of the block, whatever entries the caller passes.
 
 # One row of the table: a fixed type, so a table without rows still has its columns.
-const _KernelTimeRow = @NamedTuple{name::String, signature::String, device::Int, matched::Bool, launches::Int,
+const _KernelTimeRow = @NamedTuple{entry::Int, name::String, signature::String, device::Int, matched::Bool, launches::Int,
     total_s::Float64, median_s::Float64, min_s::Float64, max_s::Float64, share::Float64,
     block_sizes::Vector{Int}, block_size_launches::Vector{Int}}
 
@@ -17,11 +17,16 @@ The per-kernel device time of a recorded block ([`kernel_times`](@ref)). `rows` 
 table (a `KernelTimes` is one too), largest `total_s` first: one row per entry and device with at
 least one launch, then one per name and device of the launches no entry holds:
 
+- `entry` — the index of the entry in the vector of entries the table was made from (for
+  `kernel_times(f, backend; pattern)`, the entries `compiled_kernels(f, backend; launches = true,
+  pattern)` returns), so that two compilations with one name, signature and device stay apart; 0 for
+  launches no entry holds;
 - `name`, `signature` — the entry's; for launches of functions no entry holds (vendor library
-  kernels, another task's kernel) the name in their records, `signature = ""` and `matched = false`.
-  Those are grouped by name and device, so two such functions of one name share a row;
-- `matched` — whether a recorded kernel holds the function (every launch in the table was recorded);
-- `device` — 1-based; `launches`;
+  kernels, another task's kernel, a kernel object built before the block) the name in their records,
+  `signature = ""` and `matched = false`. Those are grouped by name and device, so two such functions
+  of one name share a row;
+- `matched` — whether a recorded kernel holds the function;
+- `device` — 1-based; `launches` — the records of the row;
 - `total_s`, `median_s`, `min_s`, `max_s` — of the launches' device-side durations;
 - `share` — `total_s / wall_s`;
 - `block_sizes`, `block_size_launches` — the threads per block of its launches and how many
@@ -30,17 +35,21 @@ least one launch, then one per name and device of the launches no entry holds:
 The block's figures, those of the process while `f` ran (the recording is process-wide):
 
 - `wall_s` — the host wall time of the block, from the start of the recording to the end of the
-  synchronization after `f`;
+  synchronization after `f` (when the recording did not run, the time `f` took);
 - `busy_s` — the time at least one kernel ran, on any device (the union of the launches' intervals);
 - `kernel_s` — the plain sum of every launch's duration;
 - `overlap_s = kernel_s - busy_s` — kernel time beyond the time any kernel ran: k kernels running
   together for a time t add (k − 1) t. Kernels overlap on several streams of a device, where they
   share it, or on several devices, where they do not;
 - `outside_s = wall_s - busy_s` — time in no kernel: host work, launch gaps, copies, synchronization;
-- `launches` — every launch of the block.
+- `launches` — the launch callbacks counted in the block's window (`LaunchRecording.launches`); the
+  rows count records, which also hold kernels launched without a callback (a CUDA graph);
+- `status`, `reason`, `detail` — those of the recording. When it is `:not_recorded`, `rows` is
+  empty and `busy_s`, `kernel_s`, `overlap_s` and `outside_s` are `missing`.
 
-`diagnostics_dict(t)` writes the six block figures as `times_<field>` and each row field but the two
-block-size vectors as a vector `times_kernel_<field>`, in row order (the report layer docs list them).
+`diagnostics_dict(t)` writes the block's figures and the status as `times_<field>` and each row
+field but the two block-size vectors as a vector `times_kernel_<field>`, in row order (the report
+layer docs list them).
 
 Shares can sum to more than 1 when kernels overlap. A kernel's duration is the time from its start
 to its end on the device: when kernels of other streams ran on the same device meanwhile, it includes
@@ -50,11 +59,14 @@ the run, at the clocks the device held then. Stream ids are per context.
 struct KernelTimes
     rows::Vector{_KernelTimeRow}
     wall_s::Float64
-    busy_s::Float64
-    kernel_s::Float64
-    overlap_s::Float64
-    outside_s::Float64
+    busy_s::Union{Missing, Float64}
+    kernel_s::Union{Missing, Float64}
+    overlap_s::Union{Missing, Float64}
+    outside_s::Union{Missing, Float64}
     launches::Int
+    status::Symbol
+    reason::Union{Nothing, Symbol}
+    detail::String
 end
 
 Base.length(t::KernelTimes) = length(t.rows)
@@ -69,20 +81,27 @@ wall, busy, summed, overlapping and outside time (see [`KernelTimes`](@ref)).
 
 The `f` form runs `f()` with launch recording on (as [`compiled_kernels`](@ref)`(f, backend;
 launches = true)`, which needs the `:launch_records` capability) and returns its table: the way to
-time code the caller does not own. It gives the table also when `f` looked up no kernel, or
-`pattern` keeps no entry (the unmatched rows and the block's figures remain).
+time code the caller does not own. It returns a table in every case once `f` has run: when `f`
+looked up no kernel, or `pattern` keeps no entry, the unmatched rows and the block's figures remain;
+when the launches were not recorded, the table has no rows, `wall_s` is the time `f` took, and
+`status`, `reason` and `detail` say why (with a warning). An exception of `f` propagates.
 
 The vector form takes the entries of one `compiled_kernels(…; launches = true)` call, possibly
-filtered: the block's figures cover every launch anyway. Each entry counts once.
+filtered: the block's figures cover every launch anyway. An entry passed more than once (the same
+`kernel` object) counts once, under the index of its first occurrence. It throws an `ArgumentError`
+when the launches were not recorded (the caller holds `recording`), when the entries come from
+several calls, or when there are none.
 
-Both throw an `ArgumentError` when the launches were not recorded (the reason is in the message); the
-vector form also when the entries come from several calls, or when there are none.
+The recording holds CUDA.jl's CUPTI lock while `f` runs: a `CUDA.@profile` inside `f` is not supported,
+and an `f` that waits for another task that calls `CUDA.@profile` never finishes (that task waits
+for the lock). A `CUDA.@profile` on the same task inside `f` takes the recording's buffer, which then
+stays allocated (4 MiB each time); see [`compiled_kernels`](@ref).
 """
 function kernel_times(f, backend::KA.Backend; pattern::Union{Regex, AbstractString, Nothing} = nothing)
     _require(backend, :kernel_inventory, :kernel_times)
     _require(backend, :launch_records, :kernel_times)
     ks, rec = _record_launches(f, backend)
-    _check_recorded(rec)
+    rec.status === :recorded || @warn "kernel_times: launches not recorded ($(rec.reason)): $(rec.detail)"
     pattern === nothing || (ks = filter(k -> occursin(pattern, k.name) || occursin(pattern, k.signature), ks))
     return _kernel_times(ks, rec)
 end
@@ -92,26 +111,29 @@ function kernel_times(cks::AbstractVector{<:CompiledKernel})
     rec = first(cks).recording
     rec === nothing && throw(ArgumentError("kernel_times: launches were not asked for: compiled_kernels(f, backend; launches = true)"))
     all(k -> k.recording === rec, cks) || throw(ArgumentError("kernel_times: the kernels come from several compiled_kernels calls"))
-    _check_recorded(rec)
-    return _kernel_times(unique(k -> k.kernel, cks), rec)
+    rec.status === :recorded ||
+        throw(ArgumentError("kernel_times: launches were not recorded ($(rec.reason)): $(rec.detail)"))
+    return _kernel_times(cks, rec)
 end
-
-_check_recorded(rec::LaunchRecording) = rec.status === :recorded ||
-    throw(ArgumentError("kernel_times: launches were not recorded ($(rec.reason)): $(rec.detail)"))
 
 function _kernel_times(cks, rec::LaunchRecording)
     wall = rec.wall_s
-    row(name, signature, device, matched, ls) = begin
+    rec.status === :recorded ||
+        return KernelTimes(_KernelTimeRow[], wall, missing, missing, missing, missing, rec.launches, rec.status, rec.reason, rec.detail)
+    row(entry, name, signature, device, matched, ls) = begin
         d = [l.duration_s for l in ls]
         sizes = _launched_block_sizes(ls)
-        _KernelTimeRow((name, signature, device, matched, length(ls), sum(d), Float64(Statistics.median(d)),
+        _KernelTimeRow((entry, name, signature, device, matched, length(ls), sum(d), Float64(Statistics.median(d)),
             minimum(d), maximum(d), wall > 0 ? sum(d) / wall : 0.0, first.(sizes), last.(sizes)))
     end
     rows = _KernelTimeRow[]
-    for k in cks
+    counted = Set{Any}()                 # an entry passed twice (the same kernel object) counts once
+    for (i, k) in enumerate(cks)
+        k.kernel in counted && continue
+        push!(counted, k.kernel)
         isempty(k.launches) && continue
         for dev in sort!(unique(l.device for l in k.launches))
-            push!(rows, row(k.name, k.signature, dev, true, filter(l -> l.device == dev, k.launches)))
+            push!(rows, row(i, k.name, k.signature, dev, true, filter(l -> l.device == dev, k.launches)))
         end
     end
     groups = Dict{Tuple{String, Int}, Vector{KernelLaunch}}()
@@ -119,30 +141,38 @@ function _kernel_times(cks, rec::LaunchRecording)
         push!(get!(() -> KernelLaunch[], groups, (name, l.device)), l)
     end
     for ((name, dev), ls) in sort!(collect(groups); by = first)
-        push!(rows, row(name, "", dev, false, ls))
+        push!(rows, row(0, name, "", dev, false, ls))
     end
     sort!(rows; by = r -> r.total_s, rev = true)
     busy, total = rec.busy_s, rec.kernel_s
     # The join keeps every record inside the block, so busy <= wall and busy <= total up to the
     # rounding of the sums, which the clamps absorb.
-    return KernelTimes(rows, wall, busy, total, max(total - busy, 0.0), max(wall - busy, 0.0), rec.launches)
+    return KernelTimes(rows, wall, busy, total, max(total - busy, 0.0), max(wall - busy, 0.0), rec.launches,
+        rec.status, rec.reason, rec.detail)
 end
 
+_ms(x) = ismissing(x) ? "—" : string(round(x * 1e3; digits = 3))
+
 function Base.show(io::IO, t::KernelTimes)
+    t.status === :recorded || return print(io, "KernelTimes(not recorded: ", t.reason, ", ", round(t.wall_s * 1e3; sigdigits = 4), " ms)")
     print(io, "KernelTimes(", length(t.rows), " kernels, ", t.launches, " launches, ", round(t.busy_s * 1e3; sigdigits = 4),
         " ms busy of ", round(t.wall_s * 1e3; sigdigits = 4), " ms)")
 end
 
 function Base.show(io::IO, ::MIME"text/plain", t::KernelTimes)
-    ms(x) = round(x * 1e3; digits = 3)
+    if t.status !== :recorded
+        print(io, "KernelTimes: launches not recorded (", t.reason, "): ", t.detail, "\n  the block took ", _ms(t.wall_s), " ms")
+        return nothing
+    end
     us(x) = round(x * 1e6; sigdigits = 4)
-    println(io, "KernelTimes: ", t.launches, " launches in ", ms(t.wall_s), " ms of wall time")
-    println(io, "  busy (a kernel ran) ", ms(t.busy_s), " ms; kernel time summed ", ms(t.kernel_s), " ms; overlap ",
-        ms(t.overlap_s), " ms; outside any kernel ", ms(t.outside_s), " ms")
+    println(io, "KernelTimes: ", t.launches, " launches in ", _ms(t.wall_s), " ms of wall time")
+    println(io, "  busy (a kernel ran) ", _ms(t.busy_s), " ms; kernel time summed ", _ms(t.kernel_s), " ms; overlap ",
+        _ms(t.overlap_s), " ms; outside any kernel ", _ms(t.outside_s), " ms")
+    isempty(t.detail) || println(io, "  ", t.detail)
     println(io, "  ", rpad("share", 8), rpad("total_ms", 11), rpad("launches", 10), rpad("median_us", 11), rpad("block", 16), "kernel")
     for r in t.rows
         blocks = join(("$(b)×$(n)" for (b, n) in zip(r.block_sizes, r.block_size_launches)), ",")
-        println(io, "  ", rpad(round(r.share; digits = 3), 8), rpad(ms(r.total_s), 11), rpad(r.launches, 10),
+        println(io, "  ", rpad(round(r.share; digits = 3), 8), rpad(_ms(r.total_s), 11), rpad(r.launches, 10),
             rpad(us(r.median_s), 11), rpad(blocks, 16), r.matched ? "" : "(not an entry) ", r.name,
             r.device == 1 ? "" : "  [device $(r.device)]")
     end

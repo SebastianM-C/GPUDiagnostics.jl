@@ -18,7 +18,9 @@ management of its own; `gpu_device!` is how a multi-device driver pins each shar
 
 When launches are queued asynchronously, a host clock around a launch measures enqueue latency.
 An event recorded on the launch stream fires when the GPU reaches it in stream order, so a pair
-around a launch brackets exactly that kernel — two barrier packets per launch, no host stall.
+around a launch brackets that kernel, plus any gap the device leaves between the start event and the
+kernel and between the kernel and the end event. Recording the events does not stall the host;
+reading the elapsed time waits for the end event.
 
 ```julia
 timer = LaunchTimer()
@@ -128,8 +130,8 @@ changed the median `LaunchTimer` reading by less than 1 µs per launch, or less 
 repetitions, for every kernel on the RTX 4080 SUPER and the A100, and for the 4096-item and FMA kernels on
 the H100 NVL. On the H100 NVL it read the triad 5.2 µs (6.6 %) longer with recording on (84.0 against
 78.8 µs), and the triad's record (81.2 µs) is longer than what `LaunchTimer` measured without recording.
-Either the kernel ran slower while recorded, or the record's window there is longer than the kernel;
-which was not determined.
+The difference was not broken down: these runs do not separate the kernel's own time from the gaps in
+the event window, and did not control the clocks or the cache state between them.
 
 Against Nsight Compute's `gpu__time_duration.sum` (the same block of 50 launches of each kernel, after
 3 s of warm-up, recorded in a plain process and collected by `hw_counter_command` in another, medians).

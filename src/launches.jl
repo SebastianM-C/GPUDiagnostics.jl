@@ -39,16 +39,18 @@ Why a [`LaunchRecording`](@ref) has `status = :not_recorded`, as `reason => mean
 const LAUNCH_NOT_RECORDED_REASONS = (
     :profiler_attached => "the process runs under a profiler (profiler_attached()), which holds the tracing interface",
     :cupti_in_use => "another client holds the tracing interface: CUDA.jl's own (CUDA.@profile), or a CUPTI subscriber (an NVIDIA tool, CUDA.code_sass)",
-    :cupti_unavailable => "the tracing interface cannot be used here: no CUPTI library, no profiling access, or a CUDA.jl internal the recording reads is missing",
+    :cupti_unavailable => "the tracing interface cannot be used here: no CUPTI library, no profiling access, a CUDA.jl internal the recording reads is missing, or starting it threw (the error is in the detail)",
     :nested => "another recording with launches is active in this process",
-    :teardown_failed => "stopping the tracing interface failed, in this recording or an earlier one of the process: its buffers are left allocated and no recording starts again in this process",
+    :teardown_failed => "stopping the tracing interface or freeing the recording's buffers failed, in this recording or an earlier one of the process: what it allocated is left as it is, and no recording starts again in this process",
     :records_dropped => "the tracing interface dropped records for want of buffer space",
-    :records_missing => "launches the launch callback saw have no record: another client took the records inside the block, or a task the block did not wait for was still launching",
-    :records_unattributed => "records of a recorded kernel came without a launch callback (a launch through an API the recording does not follow, such as a CUDA graph)",
+    :records_missing => "launches the launch callback saw have no record: a launch call that failed (and that the block caught), another client that took the records inside the block, or a task the block did not wait for that was still launching",
+    :buffers_unreturned => "a buffer the recording handed to the tracing interface did not come back to it, so the records in it, if any, are unknown (one possible cause: another CUPTI client took it, as a CUDA.@profile inside the block does)",
+    :records_unattributed => "records of a recorded kernel came without a launch callback (a launch through an API the recording does not follow, such as a CUDA graph), or more launches happened outside the block's window than the recording can tell apart",
     :records_unreadable => "the reader of the tracing interface rejected a record",
     :foreign_buffer => "a buffer the recording did not hand to the tracing interface came back with records during the block. It is not read (buffers another client left with the interface before the recording come back at its start, are not read either, and are not this reason)",
     :too_many_contexts => "the block launched in more contexts than the recording can wait for",
-    :join_mismatch => "the join of records to launched functions failed a check: a record's kernel name differs from the name of the recorded kernel it was joined to, a launch of a function named like a recorded kernel was joined to another function, or a correlation id appears twice",
+    :join_mismatch => "the join of records to launched functions failed a check: a record's kernel name differs from the name the runtime gives the recorded kernel it was joined to (or the runtime gives none), or a correlation id appears twice",
+    :recorder_failed => "the recorder failed after f ran (waiting for the block's contexts, or reading the end of the block); the error is in the detail",
     :timestamps_missing => "records without timestamps: the tracing interface collected none (a kernel had not finished when the records were flushed, or its device buffer for timestamps was full)",
     :timestamps_invalid => "a record's interval is not inside the block: a start before the recording started, an end before its start, or an end after the block ended",
 )
@@ -63,16 +65,22 @@ same object.
 The recording is process-wide: it holds every kernel launched in the process while `f` runs, by
 `f`'s tasks and by any other task. A launch of another task is attributed to the recorded kernel it
 launched, when `f` looked that kernel up, or else listed in `unmatched`; `wall_s` and `busy_s` are
-the process's during `f`.
+the process's during `f`. Its window runs from the start of the recording until `f` returns: a
+launch while the recording starts, or after `f` returned and before the recording stopped, is
+neither counted nor in the result (its record is dropped by its correlation id). A kernel launched
+before the block is not in it either, even when it runs into the block.
 
 - `status` — `:recorded`, or `:not_recorded`, and then every entry's `launches` is `nothing`:
   never a partial list;
 - `reason` — `nothing` when recorded, else one of [`LAUNCH_NOT_RECORDED_REASONS`](@ref);
 - `detail` — the reason in words, with the vendor's error or the counts; when recorded, empty or a
-  note (buffers another CUPTI client had left with CUPTI, flushed out unread at the start);
+  note: buffers another CUPTI client had left with CUPTI, flushed out unread at the start, and
+  contexts the block launched in that CUDA.jl no longer holds, which were not waited for;
 - `wall_s` — host wall time of the block: from the start of the recording to the end of the
   synchronization that follows `f` (when the recording did not start, the time `f` took);
-- `launches` — launches in the result: those of the recorded kernels and those in `unmatched`;
+- `launches` — the launch callbacks counted in the block's window, recorded kernels or not (0 when
+  the recording did not run). Kernels launched without a callback (a CUDA graph) are listed in
+  `unmatched` but not counted here: `unmatched` and the entries' `launches` hold records;
 - `unmatched` — launches of functions no entry holds (vendor library kernels, a kernel object built
   before the block and not looked up inside it, another task's kernel), as the name in the
   launch's record => launch;

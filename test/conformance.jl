@@ -123,7 +123,8 @@ function conformance(backend; kernel = nothing, launch = nothing, peak_threads =
                 ks = compiled_kernels(() -> nothing, backend; launches = true)
                 @test ks isa Vector{<:CompiledKernel} && isempty(ks)
                 t = kernel_times(() -> nothing, backend)         # a block that looked up nothing still has its table
-                @test t isa KernelTimes && t.wall_s > 0
+                @test t isa KernelTimes && t.status === :recorded && t.wall_s > 0
+                @test t.launches == 0 && t.busy_s == 0 && t.kernel_s == 0 && isempty(t.rows)   # and launched nothing
                 if launch !== nothing                            # a real record, joined to its kernel
                     ks = compiled_kernels(launch, backend; launches = true)
                     @test !isempty(ks) && first(ks).recording.status === :recorded

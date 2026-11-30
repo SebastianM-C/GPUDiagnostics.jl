@@ -248,7 +248,7 @@ function GD.backend_predicted_block_size(b::ROCBackend, ck::GD.CompiledKernel{<:
     isdefined(AMDGPU, :ROCKernels) && isdefined(AMDGPU.ROCKernels, :launch_threads) || return nothing
     fun = ck.kernel.fun
     return AMDGPU.device!(ck.kernel.dev) do
-        GD._ka_launch_block_size(b, ck, ndrange, n -> AMDGPU.ROCKernels.launch_threads(fun, n, typemax(Int)))
+        GD._ka_launch_block_size(b, ck, ndrange, n -> AMDGPU.ROCKernels.launch_threads(fun, n, typemax(Int)); checked = GD._prediction_checked(:AMDGPU, pkgversion(AMDGPU)))
     end
 end
 

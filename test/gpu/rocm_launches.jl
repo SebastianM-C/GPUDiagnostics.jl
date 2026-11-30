@@ -45,7 +45,7 @@ gpudiag_unpack(v) = max.((Int(v & 0xffff), Int((v >> 16) & 0xffff), Int((v >> 32
         (gpudiag_geo3!, (64, 64, 64)), (gpudiag_geo3!, (230, 4, 7)), (gpudiag_geo3!, (200, 200, 200)))
     # the prediction with the version gate bypassed (the extension's tuning, here in the test); through
     # kernel_resources when the installed KernelAbstractions is inside the checked range
-    checked = GPUDiagnostics._ka_geometry_checked()
+    checked = GPUDiagnostics._prediction_checked(:AMDGPU, pkgversion(AMDGPU))
     sweep(ck, sh) = AMDGPU.device!(ck.kernel.dev) do
         GPUDiagnostics._ka_launch_block_size(backend, ck, sh,
             n -> AMDGPU.ROCKernels.launch_threads(ck.kernel.fun, n, typemax(Int)); checked = true)
@@ -65,7 +65,7 @@ gpudiag_unpack(v) = max.((Int(v & 0xffff), Int((v >> 16) & 0xffff), Int((v >> 32
         push!(seen, (sh, ws, sweep(ck, sh)))
     end
     @info "AMD: ndrange, launched workgroup, predicted threads" seen kernelabstractions = pkgversion(KernelAbstractions)
-    checked || @error "KernelAbstractions $(pkgversion(KernelAbstractions)) is outside GPUDiagnostics._KA_GEOMETRY_CHECKED " *
-        "$(GPUDiagnostics._KA_GEOMETRY_CHECKED): once the sweep above passes with it, extend the range"
+    checked || @error "KernelAbstractions $(pkgversion(KernelAbstractions)) or AMDGPU.jl $(pkgversion(AMDGPU)) is not in " *
+        "GPUDiagnostics._KA_GEOMETRY_CHECKED / _VENDOR_GEOMETRY_CHECKED: once the sweep above passes with it, add it there"
     @test checked
 end
