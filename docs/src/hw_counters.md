@@ -34,15 +34,13 @@ using GPUDiagnostics, CUDA, KernelAbstractions
 
 backend = CUDABackend()              # use ROCBackend() with AMDGPU for AMD
 mkpath("prof")
-cmd = hw_counter_command(backend, `julia --project run.jl`;
-    set = :fp64, dir = "prof", name = "cell",
-    kernel = "my_kernel", launch_skip = 1, launch_count = 2)
+opts = (; set = :fp64, kernel = "my_kernel", launch_skip = 1, launch_count = 2)
+cmd = hw_counter_command(backend, `julia --project run.jl`; dir = "prof", name = "cell", opts...)
 run(cmd)
 hc = hw_counters("prof"; name = "cell", kernel = "my_kernel",
     slots = n_work_items * n_iterations_per_item,
     required_metrics = COUNTER_SETS[:nvidia][:fp64].metrics,
-    provenance = Dict("counter_set" => "fp64", "clock_control" => "none",
-        "cache_control" => "all", "replay_mode" => "kernel"))
+    provenance = hw_counter_provenance(backend; opts...))   # the preset and the collector's settings, as the command passed them
 hc.dispatches                       # identity, device, resources and duration of each launch
 hw_counter_derived(hc)               # vectors aligned with those dispatches
 hw_counter_summary(hc)               # medians, ranges and valid sample counts

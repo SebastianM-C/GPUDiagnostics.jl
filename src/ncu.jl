@@ -18,16 +18,32 @@ _collects_sections(::NsightCompute, kwargs) =
 _section_name(s::Union{Symbol, AbstractString}, what) =
     (t = String(s); isempty(t) || occursin(r"[\s,]", t) ? throw(ArgumentError("invalid ncu $what $(repr(s))")) : t)
 
+# The collection settings that decide what the counters describe, with the defaults of the command. The
+# command builder and `hw_counter_provenance` both take them from here, so the two cannot state different
+# defaults.
+const _NCU_SETTINGS = (; clock_control = :none, cache_control = :all, replay_mode = :kernel)
+function _check_ncu_settings(clock_control, cache_control, replay_mode)
+    clock_control in (:none, :base, :boost) || throw(ArgumentError("invalid clock_control"))
+    cache_control in (:none, :all) || throw(ArgumentError("invalid cache_control"))
+    replay_mode in (:kernel, :application) || throw(ArgumentError("replay_mode must be :kernel or :application"))
+    return nothing
+end
+function _collection_settings(::NsightCompute, kwargs)
+    s = map(k -> get(kwargs, k, _NCU_SETTINGS[k]), (; clock_control = :clock_control, cache_control = :cache_control, replay_mode = :replay_mode))
+    all(v -> v isa Symbol, s) || throw(ArgumentError("clock_control, cache_control and replay_mode are Symbols"))
+    _check_ncu_settings(s.clock_control, s.cache_control, s.replay_mode)
+    return Dict{String, Any}(String(k) => String(v) for (k, v) in pairs(s))
+end
+
 function _counter_command_args(::NsightCompute, exe, metrics; dir, name, kernel,
         launch_skip::Integer = 0, launch_count::Union{Nothing, Integer} = nothing,
-        clock_control::Symbol = :none, cache_control::Symbol = :all, replay_mode::Symbol = :kernel,
+        clock_control::Symbol = _NCU_SETTINGS.clock_control, cache_control::Symbol = _NCU_SETTINGS.cache_control,
+        replay_mode::Symbol = _NCU_SETTINGS.replay_mode,
         target_processes::Symbol = :application, section_set::Union{Nothing, Symbol, AbstractString} = nothing,
         sections = String[], profile_from_start::Bool = true)
     launch_skip >= 0 || throw(ArgumentError("launch_skip must be non-negative"))
     launch_count === nothing || launch_count > 0 || throw(ArgumentError("launch_count must be positive"))
-    clock_control in (:none, :base, :boost) || throw(ArgumentError("invalid clock_control"))
-    cache_control in (:none, :all) || throw(ArgumentError("invalid cache_control"))
-    replay_mode in (:kernel, :application) || throw(ArgumentError("replay_mode must be :kernel or :application"))
+    _check_ncu_settings(clock_control, cache_control, replay_mode)
     target_processes in (:application, :all) || throw(ArgumentError("target_processes must be :application or :all"))
     sections = something(sections, String[])
     sections isa Union{AbstractVector, Tuple} || throw(ArgumentError("sections must be a vector of ncu section identifiers"))

@@ -216,6 +216,52 @@ function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{
     timeout_s === nothing || (args = ["timeout", "-k", string(kill_after_s), string(timeout_s), args...])
     return Cmd(Cmd(_marked(args, collector)); env = cmd.env, dir = cmd.dir)
 end
+"""
+    hw_counter_provenance(backend; set = :issue, metrics = nothing, kwargs...) -> Dict{String, Any}
+    hw_counter_provenance(collector::HWCounterCollector; kwargs...)
+
+The provenance of a collection made by [`hw_counter_command`](@ref) with the same keywords, to
+pass as `provenance` to [`hw_counters`](@ref) or [`hw_counter_kernels`](@ref). The profilers do
+not write their settings into the files the readers parse, so a reader knows them only from what
+the caller states; this states it from the keywords the command was built with, defaults
+included, so the two cannot disagree by a retyped value:
+
+```julia
+opts = (; set = (:traffic, :caches), profile_from_start = false)
+run(hw_counter_command(NsightCompute(), work; dir = "prof", name = "step", opts...))
+hs = hw_counter_kernels("prof"; name = "step", provenance = hw_counter_provenance(NsightCompute(); opts...))
+```
+
+It holds `counter_set` (the preset or presets, as [`hw_counter_command`](@ref) collects them;
+absent when `metrics` overrides the presets or only ncu sections are collected) and, for Nsight
+Compute, `clock_control`, `cache_control` and `replay_mode`. Every keyword of
+[`hw_counter_command`](@ref) is accepted, and those that say nothing about the collection
+(`dir`, `name`, `executable`, `timeout_s`, `kill_after_s`, `kernel`, launch selection) are
+ignored, so one set of keywords serves both calls. Nothing is run, written or read. It is
+still the caller's statement: it describes the command these keywords build, not a collection
+that was made with other ones. The replay pass count is not here; the readers take it from the
+collection itself.
+"""
+function hw_counter_provenance(b::Backend; kwargs...)
+    _require(b, :hw_counters, :hw_counter_provenance)
+    return hw_counter_provenance(backend_counter_collector(b); kwargs...)
+end
+function hw_counter_provenance(collector::HWCounterCollector; set::Union{Nothing, Symbol, Tuple, AbstractVector} = nothing,
+        metrics = nothing, dir = nothing, name = nothing, executable = nothing, timeout_s = nothing, kill_after_s = nothing,
+        kernel = nothing, kwargs...)
+    bad = [k for k in keys(kwargs) if !(k in _collector_keywords(collector))]
+    isempty(bad) || throw(ArgumentError("$(nameof(typeof(collector))) does not accept the keyword(s) $(join(bad, ", ")); it accepts $(join(_collector_keywords(collector), ", "))"))
+    vendor = _counter_vendor(collector)
+    out = Dict{String, Any}()
+    # as in hw_counter_command: `metrics` overrides the presets, and ncu sections alone collect none
+    if metrics === nothing && !(set === nothing && _collects_sections(collector, kwargs))
+        out["counter_set"] = join(String.(_preset_names(vendor, something(set, :issue))), "+")
+    end
+    return merge!(out, _collection_settings(collector, kwargs))
+end
+# The settings of a collection the collector's command line carries and its output does not: none by default.
+_collection_settings(::HWCounterCollector, kwargs) = Dict{String, Any}()
+
 # The metrics of one preset, or the union of several (`(:traffic, :caches)`) in the order given.
 function _preset_metrics(vendor, set)
     presets = _preset_names(vendor, set)

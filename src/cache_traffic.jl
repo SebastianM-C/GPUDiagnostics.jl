@@ -207,11 +207,10 @@ an L2 hit rate and L1 store or atomic hits are not in the view; the memory-traff
 docs says why.
 
 ```julia
-cmd = hw_counter_command(NsightCompute(), `julia --project run.jl`; set = (:traffic, :caches),
-    dir = "prof", name = "step", profile_from_start = false)
+opts = (; set = (:traffic, :caches), profile_from_start = false)
+cmd = hw_counter_command(NsightCompute(), `julia --project run.jl`; dir = "prof", name = "step", opts...)
 run(cmd); run(hw_counter_source_command("prof"; name = "step", output = "prof/step_source.csv"))
-prov = Dict("counter_set" => (:traffic, :caches), "cache_control" => "all", "replay_mode" => "kernel")
-hs = hw_counter_kernels("prof"; name = "step", provenance = prov)
+hs = hw_counter_kernels("prof"; name = "step", provenance = hw_counter_provenance(NsightCompute(); opts...))
 t = memory_traffic(mix, hw_counter_instructions("prof/step_source.csv"))
 c = cache_traffic(only(filter(h -> h.kernel == t.kernel, hs)); traffic = t)
 c.classes, c.checks, c.notes

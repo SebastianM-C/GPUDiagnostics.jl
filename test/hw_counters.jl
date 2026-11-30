@@ -340,6 +340,45 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test occursin("write lookups were reported as hits", COUNTER_SETS[:nvidia][:l2].notes) && occursin("not explained", COUNTER_SETS[:nvidia][:l2].notes) && occursin("not a read hit rate", COUNTER_SETS[:nvidia][:l2].notes)
     end
 
+    @testset "provenance from the command's keywords" begin
+        flag(exec, name) = exec[findfirst(==(name), exec) + 1]
+        # one source: for every combination the command line and the provenance state the same settings
+        for kw in ((;), (; cache_control = :none), (; replay_mode = :application, cache_control = :none), (; clock_control = :base))
+            exec = hw_counter_command(NsightCompute(), `julia run.jl`; dir = "o", name = "p", timeout_s = nothing, kw...).exec
+            prov = hw_counter_provenance(NsightCompute(); kw...)
+            @test (flag(exec, "--clock-control"), flag(exec, "--cache-control"), flag(exec, "--replay-mode")) ==
+                (prov["clock_control"], prov["cache_control"], prov["replay_mode"])
+            @test prov["counter_set"] == "issue"                                  # the default preset of the command
+        end
+        @test hw_counter_provenance(NsightCompute()) ==
+            Dict("counter_set" => "issue", "clock_control" => "none", "cache_control" => "all", "replay_mode" => "kernel")
+        # the keywords of the command that say nothing about the collection are accepted, so one set serves both calls
+        opts = (; set = (:traffic, :caches), dir = "o", name = "p", executable = "/opt/ncu", timeout_s = 900, kill_after_s = 5,
+            kernel = r"k", launch_skip = 1, launch_count = 2, profile_from_start = false, target_processes = :all)
+        @test hw_counter_command(NsightCompute(), `julia run.jl`; opts...) isa Cmd
+        p = hw_counter_provenance(NsightCompute(); opts...)
+        @test p["counter_set"] == "traffic+caches" && p["cache_control"] == "all" && !haskey(p, "passes") && !haskey(p, "tool_version")
+        @test hw_counter_provenance(NsightCompute(); set = (:traffic, :traffic, :caches))["counter_set"] == "traffic+caches"   # as collected: each once
+        # presets that are not collected are not claimed: explicit metrics, or ncu sections alone
+        @test !haskey(hw_counter_provenance(NsightCompute(); metrics = ["smsp__inst_executed.sum"]), "counter_set")
+        @test !haskey(hw_counter_provenance(NsightCompute(); section_set = :detailed), "counter_set")
+        @test hw_counter_provenance(NsightCompute(); set = :l2, section_set = :detailed)["counter_set"] == "l2"
+        # the readers take it as it is, and the pass count still comes from the collection
+        f = joinpath(@__DIR__, "fixtures", "traffic", "probe_raw_sm90.csv")
+        h = first(hw_counter_kernels(f; provenance = hw_counter_provenance(NsightCompute(); set = :traffic, cache_control = :none)))
+        @test (h.provenance["counter_set"], h.provenance["cache_control"], h.provenance["replay_mode"]) == ("traffic", "none", "kernel")
+        @test h.provenance["passes"] == 5
+        # rocprofv3: the preset only; its command line carries no setting the output lacks
+        @test hw_counter_provenance(RocprofV3(); set = :fp64, kernel_trace = false) == Dict("counter_set" => "fp64")
+        # the same refusals as the command
+        @test_throws "does not accept the keyword(s) cache_control" hw_counter_provenance(RocprofV3(); cache_control = :none)
+        @test_throws "does not accept the keyword(s) kernel_trace" hw_counter_provenance(NsightCompute(); kernel_trace = false)
+        @test_throws "invalid cache_control" hw_counter_provenance(NsightCompute(); cache_control = :some)
+        @test_throws "replay_mode must be" hw_counter_provenance(NsightCompute(); replay_mode = :range)
+        @test_throws ArgumentError hw_counter_provenance(NsightCompute(); cache_control = "all")
+        @test_throws "unknown nvidia counter set :nope" hw_counter_provenance(NsightCompute(); set = :nope)
+    end
+
     @testset "ncu sections, window, stall and limiter presets" begin
         exec(; kw...) = hw_counter_command(NsightCompute(), `julia run.jl`; dir = "o", name = "p", timeout_s = nothing, kw...).exec
         after(e, flag) = e[findfirst(==(flag), e) + 1]

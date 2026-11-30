@@ -382,12 +382,12 @@ they describe the same launches, and [`cache_traffic`](@ref) puts them next to t
 class requested:
 
 ```julia
-cmd = hw_counter_command(NsightCompute(), `julia --project run.jl`; set = (:traffic, :caches),
-    dir = "prof", name = "step", profile_from_start = false)
+opts = (; set = (:traffic, :caches), profile_from_start = false)
+cmd = hw_counter_command(NsightCompute(), `julia --project run.jl`; dir = "prof", name = "step", opts...)
 run(cmd)
 run(hw_counter_source_command("prof"; name = "step", output = "prof/step_source.csv"))
 
-prov = Dict("counter_set" => (:traffic, :caches), "cache_control" => "all", "replay_mode" => "kernel")
+prov = hw_counter_provenance(NsightCompute(); opts...)               # the settings the command passed
 hs = hw_counter_kernels("prof"; name = "step", provenance = prov)    # one HWCounters per kernel name
 t = memory_traffic(m, hw_counter_instructions("prof/step_source.csv"))
 c = cache_traffic(only(filter(h -> h.kernel == t.kernel, hs)); traffic = t)
@@ -416,9 +416,11 @@ CacheTraffic: gpu_cache_private_ (1 launch)
   atomics: L2 atomics equal to requested (0)
 ```
 
-The provenance (`cache_control`, `replay_mode`, `counter_set`) is the caller's statement of how
-the collection was made; the reader does not check it against the collection. Without it the
-view says the cache settings are unknown. A value the collection lacks is shown as unknown, with
+The profiler does not write its settings into the files the readers parse, so the provenance
+(`cache_control`, `replay_mode`, `counter_set`) is the caller's statement of how the collection
+was made. [`hw_counter_provenance`](@ref) builds it from the keywords the command was built with,
+defaults included, so the two cannot differ by a retyped value; the reader still does not check
+it against the collection. Without it the view says the cache settings are unknown. A value the collection lacks is shown as unknown, with
 the reason (no traffic given, accesses the profile does not place, a metric not collected), never
 as 0 or as "no traffic".
 
