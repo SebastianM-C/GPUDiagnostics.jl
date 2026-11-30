@@ -79,14 +79,14 @@ GPUDIAGNOSTICS_GPU=rocm …
 ```
 
 Hardware the package has been exercised on (hand-run suite, or the probe / sampler / counter paths
-through a production campaign). The rows date from v0.4.2; what ran again while v0.8.0, v0.9.0 or v0.10.0 was
+through a production campaign). The rows date from v0.4.2; what ran again while v0.8.0 or v0.9.0 was
 developed is marked as such:
 
 | card | architecture | what ran |
 |---|---|---|
-| NVIDIA A100 PCIe 40 GB | sm_80 | hardware suite; swept peak probe (99 % of spec); sampler without GPM (Ampere). v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.3.1). v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes. v0.10.0: hardware suite with the `caches` preset collected together with `traffic` |
+| NVIDIA A100 PCIe 40 GB | sm_80 | hardware suite; swept peak probe (99 % of spec); sampler without GPM (Ampere). v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.3.1). v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes, and with the `caches` preset collected together with `traffic` |
 | NVIDIA H100 PCIe | sm_90 | hardware suite (also with the A100 in one process); probe, sampler, GPM |
-| NVIDIA H100 NVL | sm_90 | v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.1.0); measured memory traffic of every kernel of a particle-in-cell step. v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes. v0.10.0: hardware suite with the `caches` preset collected together with `traffic` |
+| NVIDIA H100 NVL | sm_90 | v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.1.0); measured memory traffic of every kernel of a particle-in-cell step. v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes, and with the `caches` preset collected together with `traffic` |
 | NVIDIA H100 SXM | sm_90 | probe, sampler, GPM; Nsight Compute counter presets (`fp64`, `issue`, `occupancy`, `memory`, `l2`) |
 | NVIDIA H200 SXM | sm_90 | probe, sampler, GPM |
 | NVIDIA B200 | sm_100 | probe, sampler, GPM |
