@@ -122,14 +122,19 @@ function conformance(backend; kernel = nothing, launch = nothing, peak_threads =
                 @test has(:kernel_inventory)
                 ks = compiled_kernels(() -> nothing, backend; launches = true)
                 @test ks isa Vector{<:CompiledKernel} && isempty(ks)
+                t = kernel_times(() -> nothing, backend)         # a block that looked up nothing still has its table
+                @test t isa KernelTimes && t.wall_s > 0
                 if launch !== nothing                            # a real record, joined to its kernel
                     ks = compiled_kernels(launch, backend; launches = true)
                     @test !isempty(ks) && first(ks).recording.status === :recorded
                     @test sum(k -> length(k.launches), ks) >= 1 && first(ks).recording.launches >= 1
+                    tl = kernel_times(launch, backend)
+                    @test tl.launches >= 1 && any(r -> r.matched, tl.rows) && 0 <= tl.busy_s <= tl.wall_s
                 end
             else
                 ran = Ref(false)
                 @test_throws BackendUnsupported compiled_kernels(() -> (ran[] = true), backend; launches = true)
+                @test_throws BackendUnsupported kernel_times(() -> (ran[] = true), backend)
                 @test !ran[]                                     # refused before f runs
             end
         end

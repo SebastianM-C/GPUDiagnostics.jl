@@ -43,6 +43,11 @@ fallbacks so the plumbing (and its tests) run without a GPU.
   job's optimized LLVM IR by typed opcode (the arithmetic before backend contraction);
   `fp64_issue_floor` turns a per-slot FP64 count and the measured FP64 rate into the FP64-pipe
   time floor per launch.
+- **Per-kernel device time** — `kernel_times(f, backend)` runs a block with launch recording and adds
+  up its launches per kernel (CUDA): launches, total and median device-side duration, share of the
+  block's wall time, launched block sizes, plus the time any kernel ran, the overlap and the time
+  outside any kernel (`kernel_times(cks)` does the same for the entries of `compiled_kernels(f, backend;
+  launches = true)`).
 - **Cheap probes** — `measure_launch_overhead` (device / enqueue / round-trip cost of a launch:
   the floor below which launches dominate) and `host_snapshot` (Julia and BLAS threads against
   the host cores AND the cgroup CPU quota, memory limits, OS kernel, driver / runtime / vendor
@@ -82,7 +87,7 @@ export FEATURES, supports, capabilities, BackendUnsupported,
     with_gpu_sampler, GPUTelemetry, gpu_telemetry_stats, throttle_reasons, THROTTLE_REASON_BITS,
     measure_peak_flops, peak_flops_probe, PeakProbe, measure_gemm_flops,
     CompiledKernel, KernelResources, KernelOccupancy, compiled_kernels, kernel_resources, BLOCK_SIZE_SOURCES,
-    KernelLaunch, LaunchRecording, LAUNCH_NOT_RECORDED_REASONS, LAUNCHES_DEFAULT,
+    KernelLaunch, LaunchRecording, LAUNCH_NOT_RECORDED_REASONS, LAUNCHES_DEFAULT, KernelTimes, kernel_times,
     MIX_CLASSES, SASS_RULES, AMD_RULES, MixLoop, InstructionMix, KernelInstructionMix, FP64IssueFloor,
     instruction_mix, kernel_instruction_mix, fp64_issue_floor,
     MEMORY_SPACES, MEMORY_CLASSES, MemoryAccess, SourceFrame, memory_sites, user_frame, is_exception_helper, IRAlloca,
@@ -106,6 +111,7 @@ include("peakflops.jl")    # FMA-chain FP64 peak probe
 include("launches.jl")     # the launch records of a recorded kernel (types)
 include("resources.jl")    # compile-time resource report: registers / spills / LDS / occupancy
 include("launch_records.jl")   # recording launches: the backend hook, the join and its checks
+include("kernel_times.jl")     # per-kernel device time of a recorded block
 include("memory_access.jl")     # memory instructions by space / spill tag / source line; the IR's surviving allocas
 include("instruction_mix.jl")   # static instruction mix of the disassembly + loop nest + FP64-issue floor
 include("counter_csv.jl")

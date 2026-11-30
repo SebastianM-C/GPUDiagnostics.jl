@@ -237,7 +237,9 @@ The recording is process-wide: launches other tasks make while `f` runs are in i
 to the recorded kernel they launched (when `f` looked it up) or listed in `unmatched`, and the
 recording's wall and busy time are the process's during `f`. Launches through an API the launch
 callback does not follow (a CUDA graph) are not followed: their records come without a callback, and
-the contexts only they launched in are not waited for.
+the contexts only they launched in are not waited for. When `f` looked up no kernel, or `pattern`
+keeps no entry, the result is empty and its recording cannot be reached from it:
+[`kernel_times`](@ref)`(f, backend)` returns the recording's table in every case.
 
 It is off by default ([`LAUNCHES_DEFAULT`](@ref)): nothing can detect beforehand that code inside
 the block uses CUPTI itself (`CUDA.code_sass` or `CUDA.@device_code_sass` inside `f` then throws

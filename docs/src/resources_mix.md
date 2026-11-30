@@ -111,6 +111,10 @@ ck.launches                       # Vector{KernelLaunch}: block, grid, start_s, 
 ck.recording.status               # :recorded, or :not_recorded with ck.recording.reason / .detail
 ck.recording.unmatched            # launches of functions no entry holds (cuBLAS, cuRAND): name => launch
 kernel_resources(backend, ck)     # :launched, at the size of most launches; launched_block_sizes lists all
+kernel_times(cks)                 # device time per kernel, see "Device API and kernel timing"
+kernel_times(backend) do          # the same table straight from a block, also one that looks up no kernel
+    my_driver!(state)
+end
 ```
 
 `launches = true` turns on CUPTI's activity tracing for kernels, through its legacy (process-wide)
@@ -203,6 +207,11 @@ buffers allocated as needed (100 000 records fit in six, about 252 bytes per lau
 launch for the callback's entries (1 MiB chunks). Not counted: CUPTI's own memory and its device-side
 buffers, and the reader's temporary objects. The result holds 80 bytes per launch (a `KernelLaunch`),
 plus the vectors that hold them and the names of `unmatched`.
+
+On the device, in measurements for this change (scripts outside the repository, see [Device API and
+kernel timing](device_timing.md)), recording changed what `LaunchTimer` read by less than 1 µs per
+launch, or less than the spread between repetitions, for every kernel measured but one, a memory-bound
+kernel on an H100 NVL. CUPTI's concurrent-kernel records keep kernels of different streams overlapping.
 
 ### Under Nsight Compute
 

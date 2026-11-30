@@ -32,6 +32,7 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
 | "Which kernels of the step hold the time and what limits each" (NVIDIA) | `hw_counter_command(...; section_set = :detailed, profile_from_start = false)` (or `set = :limiter`) with `hw_counter_window(backend) do … end` around steady-state steps; `hw_counter_by_kernel(csv)` → share, throughputs, top stalls, `limiter` per kernel | `hw_counters.md` |
 | A kernel touches local memory / scratch: spills or private arrays, and which lines | `kernel_instruction_mix(backend, ck)`: `.memory` / `.hot_loop.memory` (`local_*` with its tagged `spill_*` subset), `memory_sites(m; hot_loop = true)` per Julia line; `m.ir.allocas` says which array is in memory and why (`:dynamic_index`, `:escapes`). Static: code, not execution; cross-compiles too | `memory_traffic.md` |
 | Which lines generate the memory traffic of a memory-bound kernel, measured (NVIDIA) | `hw_counter_command(...; set = :traffic, profile_from_start = false)` around a window, `hw_counter_source_command` to export, `hw_counter_instructions` to read, `memory_traffic(mix, ics)` to join with the listing; `memory_sites(t; spaces = (:local, :global))` ranks lines by sectors requested (`by`). Executed shares, generic accesses resolved to where they went | `memory_traffic.md` |
+| Which kernels of code I do not instrument hold the device time, without a profiler (NVIDIA) | `kernel_times(f, b)` (or `kernel_times(compiled_kernels(f, b; launches = true))`): per kernel launches, total / median device time, share of wall, block sizes; `busy_s`, `overlap_s`, `outside_s` for the block | `device_timing.md` |
 | Need the results in a manifest / table | `diagnostics_dict(x; prefix)` per result; `GPUTelemetry` is a Tables.jl table | `report.md` |
 
 ## Rules an agent gets wrong without being told
@@ -49,13 +50,17 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
   dynamic KA kernel over a multi-dimensional or small range, or with `prefer_blocks`, gets another size)
   or `:assumed` (256). Quote an occupancy with its source; for a dynamic kernel pass `ndrange` or record launches.
   Every source assumes no dynamic shared memory at launch.
+- **A recorded duration is the kernel's start-to-end window on the device, in that run.** Shares in
+  `kernel_times` can sum past 1 when kernels overlap (`overlap_s` says how much); under concurrency a duration
+  includes sharing the device; clocks change between and within runs (read the sampler's clocks first).
 - **Recording launches is opt-in, all or nothing, and process-wide.** `compiled_kernels(f, b; launches = true)`
   (CUDA) fills `ck.launches`; check `ck.recording.status` first: `:not_recorded` (with `reason`) means NO
   launches, never a partial list. Other tasks' launches during `f` are in it. It steps aside under Nsight
   Compute and inside `CUDA.@profile`; inside `f`, `CUDA.code_sass` / `@device_code_sass` / `CUDA.@metrics` /
   `CUDA.@sample` throw, and `CUDA.@profile` is not supported: on the same task it takes the records (`:records_missing`), on
   another task it waits until the recording ends (never make `f` wait for it). `:teardown_failed` stops all
-  later recordings in the process. It synchronizes the block's contexts before returning. Under
+  later recordings in the process. It synchronizes the block's contexts before returning. For code with no
+  kernel of its own (library calls) use `kernel_times(f, b)`: `compiled_kernels` then returns no entry. Under
   Nsight Compute take the block size from the collection: `kernel_resources(b, ck; block_size =
   Int(hc.dispatches[i].resources["workgroup_size"]))`.
 - **Static counts are code, not execution.** `kernel_instruction_mix(...).total` includes cold

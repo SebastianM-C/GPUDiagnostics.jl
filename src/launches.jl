@@ -56,8 +56,9 @@ const LAUNCH_NOT_RECORDED_REASONS = (
 """
     LaunchRecording
 
-How the launches of one [`compiled_kernels`](@ref)`(f, backend; launches = true)` call were
-recorded; every entry the call returns holds the same object.
+How the launches of one [`compiled_kernels`](@ref)`(f, backend; launches = true)` call (or one
+[`kernel_times`](@ref)`(f, backend)` call) were recorded; every entry the call returns holds the
+same object.
 
 The recording is process-wide: it holds every kernel launched in the process while `f` runs, by
 `f`'s tasks and by any other task. A launch of another task is attributed to the recorded kernel it
@@ -81,7 +82,7 @@ the process's during `f`.
   `busy_s` when kernels overlapped, on several streams or devices.
 
 The two sums cover every launch of the block, so they do not change when `compiled_kernels`
-filters its entries with `pattern`.
+filters its entries with `pattern`; [`kernel_times`](@ref) reads them.
 """
 struct LaunchRecording
     status::Symbol

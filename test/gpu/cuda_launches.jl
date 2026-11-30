@@ -336,6 +336,43 @@ gpudiag_noop_callback(::Ptr{Cvoid}, ::UInt32, ::UInt32, ::Ptr{Cvoid}) = nothing
         @test rec.launches == 6
     end
 
+    @testset "kernel_times(f, backend): code the caller does not own" begin
+        # the guard forced to step aside: f runs once, then the reason is thrown
+        ext = Base.get_extension(GPUDiagnostics, :GPUDiagnosticsCUDAExt)
+        ran = Ref(0)
+        ext._TEST_STEP_ASIDE[] = (:cupti_unavailable, "forced by the hardware suite")
+        e = try
+            kernel_times(() -> (ran[] += 1; gpudiag_light!(backend)(ol, xl; ndrange = 10^6); sync()), backend)
+        catch err
+            err
+        finally
+            ext._TEST_STEP_ASIDE[] = nothing
+        end
+        @test ran[] == 1 && e isa ArgumentError && occursin("cupti_unavailable", e.msg)
+        A = CUDA.rand(Float32, 512, 512); A * A; sync()
+        gemm() = (A * A; sync())
+        @test isempty(compiled_kernels(gemm, backend; launches = true))   # no kernel looked up: nothing to reach
+        kt = kernel_times(gemm, backend)
+        @test kt.launches >= 1 && !isempty(kt.rows) && all(r -> !r.matched, kt.rows) && 0 < kt.busy_s <= kt.wall_s
+        kp = kernel_times(() -> (gpudiag_light!(backend)(ol, xl; ndrange = 10^6); gemm()), backend; pattern = r"no such kernel")
+        @test kp.launches == kt.launches + 1 && !any(r -> r.matched, kp.rows)
+        @info "kernel_times of a cuBLAS call" table = sprint(show, MIME"text/plain"(), kt)
+    end
+
+    @testset "the first recording of a session times f alone" begin
+        probe = joinpath(@__DIR__, "first_recording_probe.jl")
+        out = read(`$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $probe`, String)
+        rows = [(parse(Float64, m[2]), parse(Float64, m[3]), parse(Float64, m[4]))
+            for m in eachmatch(r"recording (\d): wall_s=(\S+) busy_s=(\S+) outside_s=(\S+)", out)]
+        @test length(rows) == 2
+        # 20 launches of about 5 ms each; the first recording once counted 130 to 250 ms of the package's own
+        # first-call compilation after f as time outside any kernel. wall - busy is the outside time before the
+        # clamp: never negative, and at most 5 % of the busy time (0.2 to 2.2 ms of about 100 ms in the runs
+        # for this change, on three cards)
+        @test all(r -> r[2] > 0.05 && 0 <= r[1] - r[2] < 0.05 * r[2] && r[3] ≈ r[1] - r[2], rows)
+        @info "first and second recording of a session (s)" first = rows[1] second = rows[2]
+    end
+
     @testset "the package's own functions inside a recorded block" begin
         ck = only(compiled_kernels(() -> (gpudiag_light!(backend, 256)(ol, xl; ndrange = 10^6); sync()), backend))
         launch() = gpudiag_light!(backend, 256)(ol, xl; ndrange = 10^6)
@@ -355,6 +392,29 @@ gpudiag_noop_callback(::Ptr{Cvoid}, ::UInt32, ::UInt32, ::Ptr{Cvoid}) = nothing
         end
         @test only(cks).recording.status === :recorded && length(only(cks).launches) == 5
         @test length(only(values(launch_times(timer)))) == 3
+    end
+
+    @testset "kernel_times against LaunchTimer" begin
+        timer = LaunchTimer()
+        heavy() = gpudiag_heavy!(backend)(ol, xl; ndrange = 10^7)
+        heavy(); sync()
+        cks = compiled_kernels(backend; launches = true) do
+            lane = launch_lane(timer, backend)
+            for _ in 1:20
+                e0 = launch_tick(timer, backend); heavy(); launch_tock!(timer, lane, backend, e0)
+            end
+            A = CUDA.rand(Float32, 256, 256); A * A                     # cuBLAS and cuRAND: rows that are not entries
+            sync()
+        end
+        kt = kernel_times(cks)
+        r = only(filter(r -> occursin("gpudiag_heavy", r.name), kt.rows))
+        ev = GPUDiagnostics.Statistics.median(only(values(launch_times(timer))))
+        # an event pair brackets the kernel plus the gap after the start event: a few µs more
+        @test r.launches == 20 && 0.9 * ev <= r.median_s <= 1.01 * ev
+        @test any(r -> !r.matched, kt.rows) && sum(r.launches for r in kt.rows) == kt.launches
+        @test kt.overlap_s >= 0 && kt.busy_s <= kt.kernel_s + 1.0e-9 && 0 < kt.busy_s <= kt.wall_s && kt.outside_s >= 0
+        @test occursin("shared", sprint(show, MIME"text/plain"(), kt)) && kernel_times(vcat(cks, cks)).rows == kt.rows
+        @info "kernel_times" table = sprint(show, MIME"text/plain"(), kt) launch_timer_median_us = ev * 1e6
     end
 
     if gpu_device_count(backend) >= 2

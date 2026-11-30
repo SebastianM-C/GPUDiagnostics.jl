@@ -725,6 +725,8 @@ end
             cap = with(good(); records = recs, callbacks = cbs((i => 0x10 for i in 1:n)...), ncallbacks = n)
             r = last(assemble(cap))
             @test r.status === :recorded && 0 <= r.busy_s <= r.wall_s && r.busy_s <= r.kernel_s + 1.0e-15
+            t = kernel_times(first(assemble(cap)))
+            @test t.outside_s >= 0 && t.overlap_s >= 0 && all(x -> 0 <= x.share <= x.launches, t.rows)
         end
         @test GPUDiagnostics._teardown_policy(nothing) == (; free_buffers = true, release_slot = true, poison = nothing)
         torn = GPUDiagnostics._teardown_policy("cuptiActivityFlushAll: CUPTIError")
@@ -760,6 +762,80 @@ end
         MISSING_INTERNALS[] = false
         @test_throws BackendUnsupported compiled_kernels(() -> (ran[] += 1), CPU(); launches = true)
         @test ran[] == 2 && LAUNCHES_DEFAULT === false
+
+        # kernel_times(f, backend) on the same backend: the table of the block, also when no entry is left
+        CAPTURE[] = with(good(); ran = false, reason = :cupti_unavailable, detail = "forced")
+        MISSING_INTERNALS[] = true
+        timed = Ref(0)
+        e = try kernel_times(() -> (timed[] += 1), FakeLaunchGPU()) catch err; err end
+        @test timed[] == 1 && e isa ArgumentError && occursin("cupti_unavailable", e.msg)
+        MISSING_INTERNALS[] = false
+        CAPTURE[] = good()
+        t = kernel_times(() -> (timed[] += 1), FakeLaunchGPU())
+        @test timed[] == 2 && t.rows[1].name == "k1" && t.rows[1].launches == 2 && t.launches == 5 && length(t.rows) == 4
+        @test Set((r.name, r.matched) for r in t.rows) == Set([("k1", true), ("k2", true), ("libk", false), ("graph", false)])
+        tp = kernel_times(() -> nothing, FakeLaunchGPU(); pattern = "no such kernel")
+        @test Set(r.name for r in tp.rows) == Set(["libk", "graph"]) && tp.busy_s == t.busy_s && tp.launches == 5
+        KERNELS[] = CompiledKernel[]                                  # the block looked up no kernel
+        @test isempty(compiled_kernels(() -> nothing, FakeLaunchGPU(); launches = true))
+        tn = kernel_times(() -> nothing, FakeLaunchGPU())             # every launch is then unmatched, named by its record
+        @test Set((r.name, r.matched, r.launches) for r in tn.rows) == Set([("k1", false, 2), ("k2", false, 1), ("libk", false, 1), ("graph", false, 1)])
+        @test tn.launches == 5 && tn.busy_s == t.busy_s
+        KERNELS[] = kernels
+        @test_throws BackendUnsupported kernel_times(() -> (timed[] += 1), CPU())
+        @test timed[] == 2
+    end
+
+    @testset "kernel_times: per-kernel device time of a recorded block" begin
+        L(start, dur; block = (256, 1, 1), device = 1) = KernelLaunch(block, (4, 1, 1), start, dur, 1, device)
+        launches_a = [L(0.0, 4.0e-3), L(5.0e-3, 2.0e-3; block = (128, 1, 1)), L(8.0e-3, 3.0e-3)]
+        launches_b = [L(1.0e-3, 2.0e-3)]                                 # overlaps a's first launch (another stream)
+        unmatched = ["gemm" => L(12.0e-3, 1.0e-3), "gemm" => L(14.0e-3, 1.0e-3), "gemm" => L(16.0e-3, 1.0e-3; device = 2)]
+        every = vcat(launches_a, launches_b, last.(unmatched))
+        busy = GPUDiagnostics._busy_s(every)
+        @test busy ≈ 12.0e-3                                              # 0-4, 5-7, 8-11, 12-13, 14-15, 16-17 ms
+        @test GPUDiagnostics._busy_s(KernelLaunch[]) == 0
+        rec = LaunchRecording(:recorded, nothing, "", 20.0e-3, 7, unmatched, busy, sum(l -> l.duration_s, every))
+        ka = CompiledKernel("gpu_a", "sig_a", nothing, :kernel_a, launches_a, rec)
+        kb = CompiledKernel("gpu_b", "sig_b", nothing, :kernel_b, launches_b, rec)
+        k0 = CompiledKernel("gpu_never", "sig", nothing, :kernel_0, KernelLaunch[], rec)
+        t = kernel_times([ka, kb, k0])
+        @test t isa KernelTimes && length(t) == 4                         # a, b, gemm on device 1 and 2; not the unlaunched kernel
+        @test [(r.name, r.device, r.matched, r.launches) for r in t.rows] ==
+            [("gpu_a", 1, true, 3), ("gpu_b", 1, true, 1), ("gemm", 1, false, 2), ("gemm", 2, false, 1)]
+        a = t.rows[1]
+        @test a.total_s ≈ 9.0e-3 && a.median_s ≈ 3.0e-3 && a.min_s ≈ 2.0e-3 && a.max_s ≈ 4.0e-3 && a.share ≈ 0.45
+        @test a.block_sizes == [256, 128] && a.block_size_launches == [2, 1] && a.signature == "sig_a"
+        @test t.wall_s == 20.0e-3 && t.busy_s ≈ 12.0e-3 && t.kernel_s ≈ 14.0e-3 && t.overlap_s ≈ 2.0e-3 && t.outside_s ≈ 8.0e-3
+        @test t.launches == 7 && sum(r.launches for r in t.rows) == 7
+        @test kernel_times([kb]).busy_s == t.busy_s                       # filtered entries: the block's figures stay
+        @test kernel_times([ka, kb, ka, k0, kb]).rows == t.rows           # an entry passed twice counts once
+        txt = sprint(show, MIME"text/plain"(), t)
+        @test occursin("can sum to more than 1", txt) && occursin("shared", txt) && occursin("clocks the device held", txt)
+        @test occursin("process-wide", txt)
+        @test occursin("(not an entry) gemm", txt) && occursin("[device 2]", txt) && occursin("KernelTimes(4 kernels", sprint(show, t))
+        @test GPUDiagnostics.Tables.istable(t) && length(collect(GPUDiagnostics.Tables.rows(t))) == 4
+        @test GPUDiagnostics.Tables.schema(t).names[1:4] == (:name, :signature, :device, :matched)
+        d = diagnostics_dict(t; prefix = "launch_")
+        @test d["launch_times_wall_s"] == 20.0e-3 && d["launch_times_outside_s"] ≈ 8.0e-3 && d["launch_times_launches"] == 7
+        @test d["launch_times_kernel_name"] == ["gpu_a", "gpu_b", "gemm", "gemm"] && d["launch_times_kernel_launches"] == [3, 1, 2, 1]
+        @test d["launch_times_kernel_matched"] == [true, true, false, false] && length(d["launch_times_kernel_share"]) == 4
+        @test all(v isa Union{Int, Float64, Bool, String, Vector{<:Union{Int, Float64, Bool, String}}} for v in values(d))
+        # exactly the keys the docs list, and none of a LaunchTimer's under the same prefix
+        written = Set(replace(k, "launch_" => ""; count = 1) for k in keys(d) if k != "gpudiagnostics_schema")
+        @test written == Set(vcat(["times_" * String(k) for k in (:wall_s, :busy_s, :kernel_s, :overlap_s, :outside_s, :launches)],
+            ["times_kernel_" * String(k) for k in (:name, :signature, :device, :matched, :launches, :total_s, :median_s, :min_s, :max_s, :share)]))
+        timer = LaunchTimer(); lane = launch_lane(timer, CPU()); launch_tock!(timer, lane, CPU(), launch_tick(timer, CPU()))
+        @test intersect(keys(diagnostics_dict(timer; prefix = "launch_")), keys(d)) == Set(["gpudiagnostics_schema"])
+        notrec = LaunchRecording(:not_recorded, :profiler_attached, "ncu", 1.0, 0, Pair{String, KernelLaunch}[], missing, missing)
+        e = try kernel_times([CompiledKernel("k", "s", nothing, nothing, nothing, notrec)]) catch err; err end
+        @test e isa ArgumentError && occursin("profiler_attached", e.msg)
+        @test_throws ArgumentError kernel_times(CompiledKernel[])
+        @test_throws ArgumentError kernel_times([CompiledKernel("k", "s", 256, nothing)])  # launches not asked for
+        other = LaunchRecording(:recorded, nothing, "", 1.0, 0, Pair{String, KernelLaunch}[], 0.0, 0.0)
+        @test_throws ArgumentError kernel_times([ka, CompiledKernel("k", "s", nothing, nothing, KernelLaunch[], other)])
+        empty_t = kernel_times([CompiledKernel("gpu_never", "sig", nothing, nothing, KernelLaunch[], other)])
+        @test isempty(empty_t.rows) && GPUDiagnostics.Tables.schema(empty_t).names[end] == :block_size_launches
     end
 
     @testset "static instruction mix: classifiers, parsers, loop nest, FP64 floor" begin
