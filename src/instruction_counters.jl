@@ -42,7 +42,7 @@ Nsight Compute's source page. Fields:
   same kernel name (1 for the first launch of that name, 2 for the second, …), one entry per
   summed launch. The source page has no launch ID; the raw page of the same collection lists that
   name's launches in the same order (by ID), so the ordinals find the kernel-level counters of
-  the same launches there. Empty when not known (an entry built with the seven-argument
+  the same launches there ([`cache_traffic`](@ref) does). Empty when not known (an entry built with the seven-argument
   constructor of 0.8.0).
 
 `ic[name]` is the column of a numeric metric or the vector of a label.

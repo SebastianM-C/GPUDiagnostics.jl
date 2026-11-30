@@ -20,7 +20,7 @@ const GPUDIAGNOSTICS_SCHEMA = 2
     diagnostics_dict(x; prefix = "") -> Dict{String, Any}
 
 Flat, TOML-safe dictionary of a result — `KernelResources`, `KernelInstructionMix` /
-`InstructionMix`, `IRMix`, `MemoryTraffic`, `FP64IssueFloor`, `PeakProbe`, `LaunchTimer`, `GPUTelemetry`,
+`InstructionMix`, `IRMix`, `MemoryTraffic`, `CacheTraffic`, `FP64IssueFloor`, `PeakProbe`, `LaunchTimer`, `GPUTelemetry`,
 `HWCounters` —
 with every key prefixed by `prefix` (the convention used by the first consumer: `kernel_`,
 `kernel_mix_`, `kernel_ir_`, `sampler_`, `hw_`), ready to `merge!` into a run manifest.
@@ -112,6 +112,46 @@ function diagnostics_dict(t::MemoryTraffic; prefix::AbstractString = "")
     _put!(d, prefix, :traffic_sectors_global, total(m -> m.sectors, :global))
     _put!(d, prefix, :traffic_sectors_global_ideal, total(m -> m.sectors_ideal, :global))
     _put!(d, prefix, :traffic_sectors_local, total(m -> m.local_sectors, :local))
+    return d
+end
+
+# ---- what the caches did with a kernel's traffic
+"""
+    diagnostics_dict(c::CacheTraffic; prefix = "") -> Dict{String, Any}
+
+The per-kernel cache view ([`cache_traffic`](@ref)) as flat keys under the stem `caches_`,
+each written only when its value is known (a `missing` one is left out, never written as 0):
+
+- `caches_kernel` (the profiler's full name), `caches_launches`, `caches_cache_control`,
+  `caches_replay_mode`;
+- `caches_requested_global_load`, `caches_requested_local_load`, `caches_requested_global_store`,
+  `caches_requested_local_store`, `caches_requested_global_atomic` — sectors requested per
+  class (only with the per-instruction counters);
+- `caches_l1_hits_global_load`, `caches_l1_hits_local_load` — load sectors L1 served;
+- `caches_l2_read_sectors`, `caches_l2_write_sectors`, `caches_l2_atomic_sectors` — sectors L2
+  received from L1;
+- `caches_dram_read_bytes`, `caches_dram_write_bytes`;
+- `caches_check_loads`, `caches_check_stores`, `caches_check_atomics` — the checks of
+  [`CacheTraffic`](@ref) (`checks`): at most 0, at most 0, and 0 when the two pages tie.
+
+Plus `"gpudiagnostics_schema"`, as every dict.
+"""
+function diagnostics_dict(c::CacheTraffic; prefix::AbstractString = "")
+    d = _newdict()
+    _put!(d, prefix, :caches_kernel, c.kernel)
+    _put!(d, prefix, :caches_launches, c.launches)
+    _put!(d, prefix, :caches_cache_control, c.cache_control)
+    _put!(d, prefix, :caches_replay_mode, c.replay_mode)
+    for r in c.classes
+        _put!(d, prefix, "caches_requested_" * String(r.class), r.requested)
+        r.class in (:global_load, :local_load) && _put!(d, prefix, "caches_l1_hits_" * String(r.class), r.l1_hits)
+    end
+    for k in (:l2_read_sectors, :l2_write_sectors, :l2_atomic_sectors, :dram_read_bytes, :dram_write_bytes)
+        _put!(d, prefix, "caches_" * String(k), getfield(c, k))
+    end
+    for k in (:loads, :stores, :atomics)
+        _put!(d, prefix, "caches_check_" * String(k), c.checks[k])
+    end
     return d
 end
 function diagnostics_dict(m::KernelInstructionMix; prefix::AbstractString = "")

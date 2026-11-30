@@ -177,7 +177,8 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "through, every read a miss, gave 50.67 % on an H100 NVL (Nsight Compute 2026.1.0) and 62.06 % on an A100 " *
         "PCIe (2026.3.1; there over a third of the hits came from lookups that were neither reads nor writes, which were " *
         "not identified), and values above 100 % were seen (up to 121.3 %: hits and lookups counted in different " *
-        "replay passes). Use it to compare launches of one kernel, not as the share of reads served by L2. " *
+        "replay passes). Use it to compare launches of one kernel, not as the share of reads served by L2; what L2 " *
+        "received from L1 and what DRAM moved per direction is the :caches preset, read with cache_traffic. " *
         "Sectors are not AMD's TCC requests, so the two hit rates have different denominators and are " *
         "not directly comparable. Three replay passes on sm_120.",
     :stalls => "Why warps do not issue: smsp__average_warps_issue_stalled_<reason>_per_issue_active.ratio for " *

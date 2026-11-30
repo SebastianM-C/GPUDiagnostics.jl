@@ -243,7 +243,7 @@ tool is not found; `GPUDIAGNOSTICS_COUNTER_TOOL` points at one outside `PATH` an
 | `:stalls` | — (no per-reason counters; `:occupancy` splits waiting on data from waiting on the arbiter) | cycles per issued instruction spent in each warp stall reason → `nvidia_stall_<reason>` |
 | `:limiter` | — | speed of light (SM, memory, DRAM throughput as fractions of peak), achieved and theoretical occupancy, and the stalls → `hw_counter_limiter` |
 | `:traffic` | — | per instruction: executed count, run-time address space, sectors addressed against ideal, local sectors, samples; and the kernel-level spill, local and global counters their sums are held against → `hw_counter_instructions`, [`memory_traffic`](@ref) |
-| `:caches` | — | per kernel: L1 hits of global and of local loads, the sectors L2 received from L1 per operation (read, write, atomic, reduction), DRAM bytes read and written → `cache_traffic`, next to `:traffic` |
+| `:caches` | — | per kernel: L1 hits of global and of local loads, the sectors L2 received from L1 per operation (read, write, atomic, reduction), DRAM bytes read and written → [`cache_traffic`](@ref), next to `:traffic` |
 
 Each `CounterSet.notes` carries the long form: what the counters are (per-wave, per-thread,
 event counts, quad-cycles), the derived keys, the validation and the trap specific to that
@@ -444,7 +444,9 @@ already cost time (rocprofv3 1.1.0 on gfx942 unless stated):
    hits came from lookups that were neither reads nor writes, which were not identified. The value has also exceeded
    100 % (100.5 % for a 4 MiB fill on the A100, 121.3 % for an 8 MiB fill collected without cache
    control), because hits and lookups can come from different replay passes. Compare it between
-   launches of one kernel; do not read it as the share of reads L2 served. Those runs are
+   launches of one kernel; do not read it as the share of reads L2 served. What L2 received
+   from L1 and what DRAM moved is the `:caches` preset, read with [`cache_traffic`](@ref)
+   ([What the caches did with the traffic](@ref)). Those runs are
    validation runs of the probes behind this page; their output is not in the repository.
 
 Kernel names as the tools report them: KernelAbstractions kernels are `gpu_<kernel name>(…)`,

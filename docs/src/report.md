@@ -12,7 +12,8 @@ using DataFrames; DataFrame(telem)  # GPUTelemetry is a Tables.jl column table
 additive within a schema version, a value the backend could not report is omitted rather than written as a
 sentinel, and every dict carries `gpudiagnostics_schema`. The IR counts are a separate dict so the
 `kernel_mix_` and `kernel_ir_` families stay apart. The dict of a measured `MemoryTraffic` names its keys
-`traffic_…`, so it can share a prefix with the static mix of the same kernel.
+`traffic_…`, so it can share a prefix with the static mix of the same kernel; the per-kernel cache view
+(`CacheTraffic`) names its keys `caches_…` for the same reason.
 
 `memory_sites` returns a vector of named tuples, which is a Tables.jl row table. Its row type is fixed, so a
 table without rows still has its columns (`DataFrame(memory_sites(m; spaces = :shared))` is an empty frame
