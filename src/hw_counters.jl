@@ -141,8 +141,17 @@ environment are preserved; an `env` prefix sets [`PROFILER_ENV`](@ref) for the c
 workload (child processes inherit the marker whether or not ncu injects them; on Windows there is
 no `env` and no marker). A `cmd` built with `addenv` or `setenv` carries its whole environment, and
 so does the returned `Cmd`: printing it, as a failed `run` does, prints those variables. `set` names a preset of
-[`COUNTER_SETS`](@ref) (`:issue` when neither `set`, `metrics` nor ncu sections are given);
-`metrics` overrides the preset. `executable` overrides the tool location. A finite timeout
+[`COUNTER_SETS`](@ref) (`:issue` when neither `set`, `metrics` nor ncu sections are given), or
+several as a tuple or vector, `set = (:traffic, :caches)`, collected in one run as the union of
+their metrics; a name the vendor has no preset for is an `ArgumentError`. One run of several presets
+describes the same launches, and costs fewer replay passes than separate runs where the tool can
+group their counters: `(:traffic, :caches)` took five passes per launch on sm_90 with Nsight Compute
+2026.1.0 and 2026.3.1, as many as `:traffic` alone, and six on sm_80 with 2026.3.1. On AMD the union goes to rocprofv3 as one
+`--pmc` group, which this package does not check against the hardware's counter limits: on gfx942 with
+rocprofv3 1.1.0 a fifth TCC counter in one group aborted it (see the `:l2` notes); no AMD combination has
+been run. Record the
+combination in the readers' `provenance` as `counter_set = (:traffic, :caches)`, kept as
+`"traffic+caches"`. `metrics` overrides the presets. `executable` overrides the tool location. A finite timeout
 uses the external `timeout` utility; `nothing` disables it. The backend extension selects
 the collector. For an external workload, explicitly pass `RocprofV3()` or `NsightCompute()`
 without loading AMDGPU or CUDA. Vendor symbols are used only for offline parsing and preset
@@ -175,7 +184,7 @@ function hw_counter_command(b::Backend, cmd::Cmd; kwargs...)
     _require(b, :hw_counters, :hw_counter_command)
     return hw_counter_command(backend_counter_collector(b), cmd; kwargs...)
 end
-function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{Nothing, Symbol} = nothing,
+function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{Nothing, Symbol, Tuple, AbstractVector} = nothing,
         dir::AbstractString, name::AbstractString, metrics = nothing, executable = nothing,
         timeout_s::Union{Nothing, Real} = 600, kill_after_s::Real = 20,
         kernel = nothing, kwargs...)
@@ -194,9 +203,7 @@ function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{
         if set === nothing && sections
             metrics = String[]
         else
-            set = something(set, :issue)
-            haskey(COUNTER_SETS[vendor], set) || throw(ArgumentError("unknown $vendor counter set :$set (available: $(join(sort!(collect(keys(COUNTER_SETS[vendor]))), ", ")))"))
-            metrics = COUNTER_SETS[vendor][set].metrics
+            metrics = _preset_metrics(vendor, something(set, :issue))
         end
     end
     metrics isa AbstractVector || throw(ArgumentError("metrics must be a vector of native names"))
@@ -209,6 +216,75 @@ function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{
     timeout_s === nothing || (args = ["timeout", "-k", string(kill_after_s), string(timeout_s), args...])
     return Cmd(Cmd(_marked(args, collector)); env = cmd.env, dir = cmd.dir)
 end
+"""
+    hw_counter_provenance(backend; set = :issue, metrics = nothing, kwargs...) -> Dict{String, Any}
+    hw_counter_provenance(collector::HWCounterCollector; kwargs...)
+
+The provenance of a collection made by [`hw_counter_command`](@ref) with the same keywords, to
+pass as `provenance` to [`hw_counters`](@ref) or [`hw_counter_kernels`](@ref). The profilers do
+not write their settings into the files the readers parse, so a reader knows them only from what
+the caller states; this states it from the keywords the command was built with, defaults
+included, so the two cannot disagree by a retyped value:
+
+```julia
+opts = (; set = (:traffic, :caches), profile_from_start = false)
+run(hw_counter_command(NsightCompute(), work; dir = "prof", name = "step", opts...))
+hs = hw_counter_kernels("prof"; name = "step", provenance = hw_counter_provenance(NsightCompute(); opts...))
+```
+
+It holds `counter_set` (the preset or presets, as [`hw_counter_command`](@ref) collects them;
+absent when `metrics` overrides the presets or only ncu sections are collected) and, for Nsight
+Compute, `clock_control`, `cache_control` and `replay_mode`. Every keyword of
+[`hw_counter_command`](@ref) is accepted, and those that say nothing about the collection
+(`dir`, `name`, `executable`, `timeout_s`, `kill_after_s`, `kernel`, launch selection) are
+ignored, so one set of keywords serves both calls. Nothing is run, written or read. It is
+still the caller's statement: it describes the command these keywords build, not a collection
+that was made with other ones. The replay pass count is not here; the readers take it from the
+collection itself.
+"""
+function hw_counter_provenance(b::Backend; kwargs...)
+    _require(b, :hw_counters, :hw_counter_provenance)
+    return hw_counter_provenance(backend_counter_collector(b); kwargs...)
+end
+function hw_counter_provenance(collector::HWCounterCollector; set::Union{Nothing, Symbol, Tuple, AbstractVector} = nothing,
+        metrics = nothing, dir = nothing, name = nothing, executable = nothing, timeout_s = nothing, kill_after_s = nothing,
+        kernel = nothing, kwargs...)
+    bad = [k for k in keys(kwargs) if !(k in _collector_keywords(collector))]
+    isempty(bad) || throw(ArgumentError("$(nameof(typeof(collector))) does not accept the keyword(s) $(join(bad, ", ")); it accepts $(join(_collector_keywords(collector), ", "))"))
+    vendor = _counter_vendor(collector)
+    out = Dict{String, Any}()
+    # as in hw_counter_command: `metrics` overrides the presets, and ncu sections alone collect none
+    if metrics === nothing && !(set === nothing && _collects_sections(collector, kwargs))
+        out["counter_set"] = join(String.(_preset_names(vendor, something(set, :issue))), "+")
+    end
+    return merge!(out, _collection_settings(collector, kwargs))
+end
+# The settings of a collection the collector's command line carries and its output does not: none by default.
+_collection_settings(::HWCounterCollector, kwargs) = Dict{String, Any}()
+
+# The metrics of one preset, or the union of several (`(:traffic, :caches)`) in the order given.
+function _preset_metrics(vendor, set)
+    presets = _preset_names(vendor, set)
+    # one preset: its metric vector as it is, as before several could be given
+    length(presets) == 1 && set isa Symbol && return COUNTER_SETS[vendor][set].metrics
+    out = String[]
+    for s in presets
+        append!(out, COUNTER_SETS[vendor][s].metrics)
+    end
+    return unique!(out)
+end
+# The preset names of `set` (a Symbol, or a tuple or vector of them), each a preset of the vendor, each once.
+function _preset_names(vendor, set)
+    presets = set isa Symbol ? (set,) : Tuple(set)
+    isempty(presets) && throw(ArgumentError("set must name at least one preset"))
+    out = String[]
+    for s in presets
+        s isa Symbol || throw(ArgumentError("set is a preset name or a tuple or vector of them, got $(repr(s))"))
+        haskey(COUNTER_SETS[vendor], s) || throw(ArgumentError("unknown $vendor counter set :$s (available: $(join(sort!(collect(keys(COUNTER_SETS[vendor]))), ", ")))"))
+    end
+    return unique!(collect(Symbol, presets))
+end
+
 # The marker lets the workload (and `peak_flops_probe`) know it runs under a counter collector. Set through
 # `env`, not `addenv`: that would copy all of ENV into the Cmd, which prints it (secrets included) on failure.
 function _marked(args, collector; windows::Bool = Sys.iswindows())
@@ -361,6 +437,10 @@ and three of them are labels without a value (`memory_type`, `memory_access_type
 `memory_access_size_type`).
 `provenance` can record `tool_version`, `clock_control`, `cache_control`, `replay_mode`,
 and `counter_set`; only allowlisted measurement fields are retained, never commands or paths.
+A `counter_set` of several presets, `(:traffic, :caches)`, must name presets of the collection's
+vendor and is kept as `"traffic+caches"` (each preset once, in the order given, as the command
+collects them). Provenance is the caller's statement of how the collection was made; the reader
+does not check it against the collection.
 """
 function hw_counters(path::AbstractString; vendor = nothing, name = nothing, kernel = nothing, slots = nothing,
         device_overrides = Dict(), provenance = Dict(), required_metrics = nothing)
@@ -448,11 +528,18 @@ function _counter_csv_vendor(file)
 end
 
 const _COUNTER_PROVENANCE = ("tool_version", "clock_control", "cache_control", "replay_mode", "counter_set", "passes")
-function _counter_provenance(input)
+# The provenance is the caller's statement of how a collection was made, not something read from it. A
+# `counter_set` of several presets is checked against the vendor's presets and named the way the command collects
+# them (each once, in the order given), so one collection gets one string.
+function _counter_provenance(input; vendor::Union{Nothing, Symbol} = nothing)
     out = Dict{String, Any}()
     for (k, v) in pairs(input)
         String(k) in _COUNTER_PROVENANCE || continue
         ismissing(v) && continue
+        if String(k) == "counter_set" && v isa Union{Tuple, AbstractVector}
+            all(x -> x isa Symbol, v) || throw(ArgumentError("provenance counter_set: several presets are given as Symbols, got $(repr(v))"))
+            v = join(String.(vendor === nothing ? unique(v) : _preset_names(vendor, v)), "+")
+        end
         v isa Union{AbstractString, Symbol, Real} || throw(ArgumentError("provenance values must be scalars"))
         out[String(k)] = v isa Symbol ? String(v) : v
     end
@@ -494,7 +581,7 @@ function _build_counters(collector::HWCounterCollector, file, dispatches, rows, 
                 throw(ArgumentError("required counter $c is unavailable on one or more selected dispatches"))
         end
     end
-    prov = _counter_provenance(provenance)
+    prov = _counter_provenance(provenance; vendor)
     # The tool's own replay pass count is provenance of THIS selection: every selected dispatch must
     # agree, and a caller-supplied value wins. (ncu writes it per launch as profiler__replayer_passes.)
     if !haskey(prov, "passes")

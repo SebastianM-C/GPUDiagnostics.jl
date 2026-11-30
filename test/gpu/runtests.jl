@@ -440,6 +440,7 @@ const PRIVATE_READ_LINE = findfirst(l -> occursin("GPUDIAG_PRIVATE_" * "READ", l
     # A separate file: `@cuda` must not be expanded on the ROCm side.
     VENDOR == "cuda" && include(joinpath(@__DIR__, "cuda_register_cap.jl"))
     VENDOR == "cuda" && include(joinpath(@__DIR__, "cuda_traffic.jl"))
+    VENDOR == "cuda" && include(joinpath(@__DIR__, "cuda_caches.jl"))
     VENDOR == "cuda" && include(joinpath(@__DIR__, "cuda_launches.jl"))
-    VENDOR == "rocm" && include(joinpath(@__DIR__, "rocm_launches.jl"))   # written for a rented card, not yet run
+    VENDOR == "rocm" && include(joinpath(@__DIR__, "rocm_launches.jl"))   # ran on an MI350X before the last two edits of the file
 end

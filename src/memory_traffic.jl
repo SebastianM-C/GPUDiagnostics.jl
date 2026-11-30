@@ -96,8 +96,14 @@ to several, so do not zip it with the listing's accesses), `memory` (counts over
 [`TRAFFIC_CLASSES`](@ref)), `unclassified` (executions of instructions the profiler labels as
 memory accesses and the classes have no place for, such as an opcode outside the classifier's
 table: 0 when there is none, `missing` when the collection has neither `memory_type` nor
-`memory_access_type` to tell) and `line_info`. [`memory_sites`](@ref) groups it by source
-line.
+`memory_access_type` to tell), `line_info`, and `ordinals`: which launches of the kernel were
+joined, as positions among the source page's launches of that kernel name
+([`InstructionCounters`](@ref)`.ordinals`), in increasing order, one per launch and each once
+(the constructor checks); empty when an input did not record them (an `InstructionCounters`
+built with 0.8.0's constructor, or a `MemoryTraffic` built with its eight-argument one), and
+then also for a sum of launches of which only some record them. [`memory_sites`](@ref) groups
+it by source line. The layout changed after 0.8.0 (the `ordinals` field): a `MemoryTraffic`
+serialized by 0.8.0 cannot be read back by this version.
 """
 struct MemoryTraffic
     kernel::String
@@ -108,7 +114,13 @@ struct MemoryTraffic
     memory::TrafficCounts
     unclassified::Union{Missing, Int}
     line_info::Bool
+    ordinals::Vector{Int}
+    MemoryTraffic(kernel, launches, executed, samples, accesses, memory, unclassified, line_info, ordinals) =
+        new(kernel, launches, executed, samples, accesses, memory, unclassified, line_info, _check_ordinals(ordinals, launches, "MemoryTraffic"))
 end
+# 0.8.0's constructor: which launches were joined is not known
+MemoryTraffic(kernel, launches, executed, samples, accesses, memory, unclassified, line_info) =
+    MemoryTraffic(kernel, launches, executed, samples, accesses, memory, unclassified, line_info, Int[])
 
 Base.show(io::IO, t::MemoryTraffic) = print(io, "MemoryTraffic(", first(split(t.kernel, '(')), ": ", t.executed,
     " executed, local ", t.memory.local_load + t.memory.local_store, " (spills ",
@@ -183,7 +195,8 @@ each launch on its own and sums them. Two specializations of a kernel can pass u
 names: when they differ in a constant, the one whose every operand matches is taken; when
 their code is the same instruction for instruction, the join cannot choose and the error
 shows where the names differ. `kernel` (a substring or a `Regex` of the profiler's name)
-selects the launches to consider. Given one `InstructionCounters`, it joins that launch.
+selects the launches to consider. Given one `InstructionCounters`, it joins that launch. The
+result records which launches it joined (`ordinals`, see [`MemoryTraffic`](@ref)).
 
 A launch needs `inst_executed` with a value on every instruction. With
 `thread_inst_executed_true`, an instruction whose predicate no thread took in a launch counts
@@ -248,7 +261,7 @@ function memory_traffic(mix, ic::InstructionCounters)
     memory = TrafficCounts(ntuple(k -> get(acc, TRAFFIC_CLASSES[k], 0), length(TRAFFIC_CLASSES)))
     all_samples = samples === nothing || any(ismissing, samples) ? missing : Int(sum(samples))
     return MemoryTraffic(ic.kernel, ic.launches, Int(sum(executed)), all_samples, accesses, memory, unclassified,
-        any(m -> !isempty(m.access.stack), accesses))
+        any(m -> !isempty(m.access.stack), accesses), sort(ic.ordinals))
 end
 
 function memory_traffic(mix, ics::AbstractVector{InstructionCounters}; kernel = nothing)
@@ -275,6 +288,9 @@ function memory_traffic(mix, ics::AbstractVector{InstructionCounters}; kernel = 
     names = unique!([ics[i].kernel for i in hits])
     length(names) == 1 || throw(ArgumentError("memory_traffic: $(length(names)) kernels of the collection have this code and it does " *
         "not tell them apart: $(join(_where_names_differ(names), ", ")). Select one with `kernel` (a substring or a Regex of its name)"))
+    given = reduce(vcat, (ics[i].ordinals for i in hits))
+    allunique(given) || throw(ArgumentError("memory_traffic: launch $(first(filter(x -> count(==(x), given) > 1, given))) of " *
+        "$(first(split(only(names), '('))) is given more than once"))
     return _sum_traffic([memory_traffic(mix, ics[i]) for i in hits])
 end
 
@@ -326,8 +342,10 @@ function _sum_traffic(ts::Vector{MemoryTraffic})
     memory = TrafficCounts(ntuple(k -> sum(t -> t.memory[k], ts), length(TRAFFIC_CLASSES)))
     samples = any(t -> ismissing(t.samples), ts) ? missing : sum(t -> t.samples, ts)
     unclassified = any(t -> ismissing(t.unclassified), ts) ? missing : sum(t -> t.unclassified, ts)
+    # the launches joined: known only when every part knows its own
+    ordinals = any(t -> isempty(t.ordinals), ts) ? Int[] : sort!(reduce(vcat, (t.ordinals for t in ts)))
     return MemoryTraffic(first(ts).kernel, sum(t -> t.launches, ts), sum(t -> t.executed, ts), samples, accesses, memory,
-        unclassified, first(ts).line_info)
+        unclassified, first(ts).line_info, ordinals)
 end
 
 """
@@ -388,8 +406,9 @@ of the static method. One row per site, a Tables.jl table whose columns do not d
   site's accesses address, the tool's theoretical count. A gather and a private-array read at a
   per-thread index rank above a coalesced access that runs as often. It is a ranking of
   demand, not a measurement of what limits the kernel: an access served from cache weighs the
-  same as one that goes to DRAM. The kernel's cache hit rate (`:l2`) and throughputs
-  (`:limiter`) say whether memory limits the kernel, not which line does;
+  same as one that goes to DRAM. The kernel's throughputs (`:limiter`) say whether memory
+  limits the kernel, not which line does; the `:l2` preset's hit rate counts write lookups as
+  hits and is not the share of reads L2 served;
 - `:excess` — sectors beyond the tool's ideal number on the global accesses. The ideal is for
   the threads that took part, so the excess depends on how many did as well as on the layout;
 - `:executed` — executed memory instructions, the measured counterpart of the static table;

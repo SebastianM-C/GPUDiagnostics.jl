@@ -34,15 +34,13 @@ using GPUDiagnostics, CUDA, KernelAbstractions
 
 backend = CUDABackend()              # use ROCBackend() with AMDGPU for AMD
 mkpath("prof")
-cmd = hw_counter_command(backend, `julia --project run.jl`;
-    set = :fp64, dir = "prof", name = "cell",
-    kernel = "my_kernel", launch_skip = 1, launch_count = 2)
+opts = (; set = :fp64, kernel = "my_kernel", launch_skip = 1, launch_count = 2)
+cmd = hw_counter_command(backend, `julia --project run.jl`; dir = "prof", name = "cell", opts...)
 run(cmd)
 hc = hw_counters("prof"; name = "cell", kernel = "my_kernel",
     slots = n_work_items * n_iterations_per_item,
     required_metrics = COUNTER_SETS[:nvidia][:fp64].metrics,
-    provenance = Dict("counter_set" => "fp64", "clock_control" => "none",
-        "cache_control" => "all", "replay_mode" => "kernel"))
+    provenance = hw_counter_provenance(backend; opts...))   # the preset and the collector's settings, as the command passed them
 hc.dispatches                       # identity, device, resources and duration of each launch
 hw_counter_derived(hc)               # vectors aligned with those dispatches
 hw_counter_summary(hc)               # medians, ranges and valid sample counts
@@ -239,10 +237,11 @@ tool is not found; `GPUDIAGNOSTICS_COUNTER_TOOL` points at one outside `PATH` an
 | `:occupancy` | resident waves and wait fractions (quad-cycle SQ counters) → latency-bound vs issue-bound | achieved warps per SM over active cycles → `nvidia_active_occupancy` |
 | `:memory` | TA / TD busy, TCP stalls, L1 miss → is the in-order vector-memory pipe the wall | DRAM bytes → achieved bandwidth |
 | `:fp64` | FMA / ADD / MUL / TRANS F64 per wave → `fp64_flop_per_slot` against the algorithmic count | DFMA / DADD / DMUL per thread → `fp64_flop_per_slot` |
-| `:l2` | TCC hits / misses, fabric and HBM reads → does the working set live in L2 or HBM | L2 sector hit rate → `nvidia_l2_sector_hit_rate` |
+| `:l2` | TCC hits / misses, fabric and HBM reads → does the working set live in L2 or HBM | hits over all L2 sector lookups, of every source and operation → `nvidia_l2_sector_hit_rate`; in measured runs write lookups were reported as hits, so it is not a read hit rate (item 9 of [Reading the counters](@ref)) |
 | `:stalls` | — (no per-reason counters; `:occupancy` splits waiting on data from waiting on the arbiter) | cycles per issued instruction spent in each warp stall reason → `nvidia_stall_<reason>` |
 | `:limiter` | — | speed of light (SM, memory, DRAM throughput as fractions of peak), achieved and theoretical occupancy, and the stalls → `hw_counter_limiter` |
 | `:traffic` | — | per instruction: executed count, run-time address space, sectors addressed against ideal, local sectors, samples; and the kernel-level spill, local and global counters their sums are held against → `hw_counter_instructions`, [`memory_traffic`](@ref) |
+| `:caches` | — | per kernel: L1 hits of global and of local loads, the sectors L2 received from L1 per operation (read, write, atomic, reduction), DRAM bytes read and written → [`cache_traffic`](@ref), next to `:traffic` |
 
 Each `CounterSet.notes` carries the long form: what the counters are (per-wave, per-thread,
 event counts, quad-cycles), the derived keys, the validation and the trap specific to that
@@ -250,8 +249,27 @@ preset. Print `COUNTER_SETS[:amd][:memory].notes` before interpreting a collecti
 
 `COUNTER_SETS[vendor][intent]` is a `CounterSet` with native metrics, validation context,
 known pass count (or `missing`), and notes. Intents are `:issue`, `:occupancy`, `:memory`,
-`:fp64`, and `:l2` on both vendors, plus `:stalls`, `:limiter` and `:traffic` on NVIDIA. Use
+`:fp64`, and `:l2` on both vendors, plus `:stalls`, `:limiter`, `:traffic` and `:caches` on NVIDIA. Use
 `metrics = ["native_metric", ...]` for a custom collection.
+
+Several presets go into one collection as a tuple or vector, `set = (:traffic, :caches)`: the
+collector gets the union of their metrics, each once, and every launch of the run carries all of
+them, so the two views describe the same launches. A name the vendor has no preset for is an
+`ArgumentError`, as it is alone. Pass the combination to the readers as
+`provenance = Dict("counter_set" => (:traffic, :caches), …)`; it is kept as `"traffic+caches"`.
+The tool groups the union into passes itself, so a combination can cost fewer passes than its
+parts run one after the other. Measured per launch on kernels with known answers (the runs'
+output is not in the repository):
+
+| card | arch | Nsight Compute | `:traffic` | `:caches` | `(:traffic, :caches)` |
+|---|---|---|---|---|---|
+| H100 NVL | sm_90 | 2026.1.0 | 5 | 1 | 5 |
+| H100 PCIe | sm_90 | 2026.3.1 | 5 | 1 | 5 |
+| A100 PCIe | sm_80 | 2026.3.1 | 5 | 3 | 6 |
+
+On AMD the union goes to rocprofv3 as one `--pmc` group, which this package does not check
+against the hardware's counter limits: on gfx942 with rocprofv3 1.1.0 a fifth TCC counter in one
+group aborted rocprofv3 (item 5 below). No AMD combination has been run.
 AMD presets fit one pass on gfx942 with rocprofv3 1.1.0 / ROCm 7.2.4; parser and derived
 quantity tests use saved MI300X captures. Passing a GPU execution test does not validate
 hardware-counter collection. Capacity and metric support on other architectures require
@@ -415,6 +433,43 @@ already cost time (rocprofv3 1.1.0 on gfx942 unless stated):
    `rocm/dev-ubuntu-24.04` plus `libdw1`, `--device=/dev/kfd --device=/dev/dri
    --security-opt seccomp=unconfined --ipc=host`, the host's juliaup and depot bind-mounted with
    `HOME` and `JULIA_DEPOT_PATH` set, and `ROCM_PATH=/opt/rocm`.
+9. **NVIDIA's L2 hit rate is not a read hit rate.** The `:l2` preset collects
+   `lts__t_sector_hit_rate.pct` (`nvidia_l2_sector_hit_rate`), which `ncu --query-metrics`
+   describes as the "proportion of L2 sector lookups that hit" (2026.1.0 and 2026.3.1, gh100 and
+   ga100): its lookups are all of L2's, of every source and operation. What it gave next to the
+   L2 counters by operation and source, on a kernel that streams 128 MiB of `Float64` through
+   (4,194,304 sectors read from L1, every one an L2 miss, and as many written), from empty caches
+   (validation runs of the probes behind this page with 84 metrics, 10 replay passes on the H100
+   NVL and 15 on the A100; their output is not in the repository):
+
+   | | H100 NVL, Nsight Compute 2026.1.0 | A100 PCIe, 2026.3.1 |
+   |---|---|---|
+   | `lts__t_sector_hit_rate.pct` | 50.67 | 62.06 |
+   | L2 sector lookups / hits (`lts__t_sectors`, `_lookup_hit`) | 12,822,436 / 6,496,926 | 16,484,449 / 10,231,058 |
+   | reads: lookups / hits / misses | 6,290,873 / 868 / 6,303,564 | 6,296,956 / 1,049 / 6,280,798 |
+   | reads from L1 / from the L2 fabric | 4,194,304 / 2,095,272 | 4,194,304 / 2,102,720 |
+   | writes: lookups / hits / misses | 6,294,740 / 6,303,516 / 20 | 6,288,349 / 6,298,131 / 10 |
+   | atomics, reductions | 0, 0 | 0, 0 |
+   | lookups that are none of these / their hits (by difference) | 236,823 / 192,542 | 3,899,144 / 3,931,878 |
+
+   What these runs show: write lookups were reported as hits (as many as the write lookups or
+   more), and they are most of the hits (97 % on the H100 NVL, 62 % on the A100), so the ratio is
+   near half or above for a kernel none of whose reads hit; the reads from the fabric between the
+   two L2 partitions are among the lookups; and on the A100 over a third of the hits came from
+   lookups that are not reads, writes, atomics or reductions, which are not explained. The value also exceeded 100 %, which is not explained
+   either: 100.5 % for a 4 MiB fill on the A100 (5.5 µs; another collection with the same 84
+   metrics in 15 passes: 218,205 lookups and 219,269 hits; reads 768 / 589 / 179, writes
+   196,367 / 198,450 / 0) and
+   121.3 % for an 8 MiB fill collected without cache control (10.9 µs, A100, 20 metrics in five
+   passes, which did not collect the totals; its read lookups were 140 and its read hits 611).
+   The Profiling Guide (Range and Precision) says "Out-of-range metrics often occur when the
+   profiler replays the kernel launch to collect metrics, and work distribution is significantly
+   different across replay passes. A metric such as hit rate (hits / queries) can have
+   significant error if hits and queries are collected on different passes and the kernel does
+   not saturate the GPU to reach a steady state (generally > 20 µs)."; whether that is the cause
+   here is not established. Compare the value between launches of one kernel; do not read it as
+   the share of reads L2 served. What L2 received from L1 and what DRAM moved is the `:caches`
+   preset, read with [`cache_traffic`](@ref) ([What the caches did with the traffic](@ref)).
 
 Kernel names as the tools report them: KernelAbstractions kernels are `gpu_<kernel name>(…)`,
 AcceleratedKernels' `foreachindex` is `gpu__forindices_global_(…)`, and runtime-internal
@@ -486,7 +541,7 @@ report the number of contributing observations.
 | `amd_elapsed_occupancy` | `sq_cycle_unit × SQ_WAVE_CYCLES / (GRBM_GUI_ACTIVE / n_xcd) / n_cu / max_waves_per_cu`; the unit is 4 on CDNA, 1 on RDNA. |
 | `nvidia_active_occupancy` | SM active-warp percentage of sustained peak over active cycles / 100. Its averaging window differs from AMD's estimate. |
 | `amd_l2_request_hit_rate` | TCC hits / (hits + misses). |
-| `nvidia_l2_sector_hit_rate` | L2 sector lookup hit percentage / 100; sectors and requests are distinct denominators. |
+| `nvidia_l2_sector_hit_rate` | L2 sector lookup hits over all L2 sector lookups, of every source and operation, / 100; in measured runs write lookups were reported as hits and the value exceeded 1, unexplained (item 9 of [Reading the counters](@ref)); not the share of reads L2 served; sectors and requests are distinct denominators. |
 | `nvidia_fp64_pipe_peak_fraction` | FP64 pipe percentage of sustained peak over active cycles / 100; not a portable fraction of wall time issuing FP64. |
 
 AMD issue, wait, residency and unit-busy estimates keep `amd_` names. The formulas retain

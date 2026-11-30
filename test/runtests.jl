@@ -1725,5 +1725,6 @@ end
     end
 
     include("hw_counters.jl")
+    include("cache_traffic.jl")
     include("gpu_metrics.jl")
 end

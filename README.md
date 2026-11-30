@@ -23,6 +23,7 @@ Not registered yet: `pkg> add https://github.com/SebastianM-C/GPUDiagnostics.jl`
 | Which kernels of code I do not instrument hold the device time, and with which block sizes were they launched (NVIDIA)? | `kernel_times(f, backend)` → `KernelTimes`; `compiled_kernels(f, backend; launches = true)` for the launches of each kernel (CUPTI, opt-in, process-wide) | [kernel timing](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/device_timing/) |
 | Is the kernel's local memory / scratch spills or private arrays, and from which source lines? | `kernel_instruction_mix(...).memory` (spill-tagged subset of the local accesses), `memory_sites`, `kernel_ir_mix(...).allocas` | [memory traffic](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/memory_traffic/) |
 | Which lines generate a kernel's memory traffic, measured (NVIDIA)? | `hw_counter_command(...; set = :traffic)`, `hw_counter_instructions`, `memory_traffic(mix, ics)`, `memory_sites(traffic)` | [memory traffic](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/memory_traffic/) |
+| What did L1, L2 and DRAM do with that traffic, per kernel (NVIDIA)? | `hw_counter_command(...; set = (:traffic, :caches))`, `cache_traffic(h; traffic)` → `CacheTraffic` | [memory traffic](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/memory_traffic/) |
 | What instructions is the kernel made of — here, or on a GPU I have not rented yet? | `kernel_instruction_mix` (AMD ISA / NVIDIA SASS by class, per loop; `target = "gfx942"` cross-compiles), `kernel_ir_mix`, `fp64_issue_floor` | [instruction mix](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/resources_mix/) |
 | Hardware counters per dispatch on AMD or NVIDIA? | `hw_counter_command`, `hw_counters`, `hw_counter_derived` (rocprofv3 / Nsight Compute) | [hardware counters](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/hw_counters/) |
 | How do I store or read all of that? | `diagnostics_dict(x; prefix)` (flat TOML-safe dicts, stable keys), `show`, Tables.jl on `GPUTelemetry` | [report layer](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/report/) |
@@ -83,9 +84,9 @@ developed is marked as such:
 
 | card | architecture | what ran |
 |---|---|---|
-| NVIDIA A100 PCIe 40 GB | sm_80 | hardware suite; swept peak probe (99 % of spec); sampler without GPM (Ampere). v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.3.1). v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes |
+| NVIDIA A100 PCIe 40 GB | sm_80 | hardware suite; swept peak probe (99 % of spec); sampler without GPM (Ampere). v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.3.1). v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes, and with the `caches` preset collected together with `traffic` |
 | NVIDIA H100 PCIe | sm_90 | hardware suite (also with the A100 in one process); probe, sampler, GPM |
-| NVIDIA H100 NVL | sm_90 | v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.1.0); measured memory traffic of every kernel of a particle-in-cell step. v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes |
+| NVIDIA H100 NVL | sm_90 | v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.1.0); measured memory traffic of every kernel of a particle-in-cell step. v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes, and with the `caches` preset collected together with `traffic` |
 | NVIDIA H100 SXM | sm_90 | probe, sampler, GPM; Nsight Compute counter presets (`fp64`, `issue`, `occupancy`, `memory`, `l2`) |
 | NVIDIA H200 SXM | sm_90 | probe, sampler, GPM |
 | NVIDIA B200 | sm_100 | probe, sampler, GPM |

@@ -207,7 +207,11 @@ source page writes an integer template argument as `<(int)3, …>` where the raw
 captures), so a name taken from either selects here; a `Regex` is matched against the kept form. Each launch is
 joined on its own and the
 launches are summed afterwards, because what an instruction did is a fact of one launch: whether
-any thread took its predicate, and where a generic access went.
+any thread took its predicate, and where a generic access went. The source page has no launch
+ID, so each entry of `hw_counter_instructions` records which launch of its kernel name it is
+(`ordinals`: 1 for the first block of that name in the export, 2 for the second, …), and the
+joined result records the ordinals of the launches it took; the raw page lists the launches of
+a name in the same order, by ID.
 
 Every memory instruction becomes a [`MeasuredAccess`](@ref):
 
@@ -239,7 +243,11 @@ unit suite has the case as a synthetic profile.)
 together; `:excess` by the sectors beyond the ideal number; `:executed`, `:bytes`, `:samples`,
 or a function of a row. The sector counts are the tool's theoretical ones, what the accesses
 address: they rank demand. Whether that demand is what limits the kernel is a question for the
-cache hit rate (the `:l2` preset) and the throughputs (`:limiter`) of the same kernel.
+throughputs (`:limiter`) of the same kernel. The `:l2` preset's hit rate does not answer it: it
+divides hits by every L2 sector lookup, writes included, and counts write lookups as hits, so a
+kernel whose every read misses can show 50 % or more (item 9 of [Reading the counters](@ref)).
+What L1, L2 and DRAM did with the sectors is the per-kernel view of
+[What the caches did with the traffic](@ref).
 
 For a run manifest, `diagnostics_dict(t; prefix = "kernel_")` gives the totals of a
 `MemoryTraffic` as flat keys: `traffic_kernel` (the profiler's full name of the kernel, argument
@@ -298,8 +306,8 @@ contiguous run for a warp, and 16 equally likely offsets spread a warp's 64-bit 
   measurement under its own conditions (serialized launches, cache control), not a benchmark.
   A collection of a whole solver step is slow: one step of about 360 launches of a
   particle-in-cell code took 5 minutes to collect on the first configuration and 30 on the
-  second (card and tool version both differ, so the cause is not separated), against a fraction
-  of a second unprofiled. Profile one step in a window, and raise
+  second (card and tool version both differ, so the cause is not separated; those collections
+  are not in the repository), against a fraction of a second unprofiled. Profile one step in a window, and raise
   `timeout_s` of [`hw_counter_command`](@ref) (600 s by default) for it.
   Kernel replay, the default, saves the memory a kernel can access before the first pass and
   restores what it writes before each later one, and NVIDIA's
@@ -363,3 +371,291 @@ contiguous run for a warp, and 16 equally likely offsets spread a warp's 64-bit 
 - **Derived metrics need their hardware counters.** Asked for `sass__inst_executed_local_loads`
   without `smsp__sass_inst_executed_op_local_ld`, Nsight Compute 2026.1.0 left it out of the
   report without a message. The preset asks for the hardware counters.
+
+## What the caches did with the traffic
+
+The per-line table says which lines request which sectors. What L1, L2 and DRAM then did with
+all of it is in Nsight Compute's kernel-level counters, which the `:caches` preset collects:
+the sectors of global and of local loads that hit in L1, the sectors L2 received from the L1TEX
+unit per operation, and the bytes DRAM read and wrote. Collected in the same run as `:traffic`,
+they describe the same launches, and [`cache_traffic`](@ref) puts them next to the sectors each
+class requested:
+
+```julia
+opts = (; set = (:traffic, :caches), profile_from_start = false)
+cmd = hw_counter_command(NsightCompute(), `julia --project run.jl`; dir = "prof", name = "step", opts...)
+run(cmd)
+run(hw_counter_source_command("prof"; name = "step", output = "prof/step_source.csv"))
+
+prov = hw_counter_provenance(NsightCompute(); opts...)               # the settings the command passed
+hs = hw_counter_kernels("prof"; name = "step", provenance = prov)    # one HWCounters per kernel name
+t = memory_traffic(m, hw_counter_instructions("prof/step_source.csv"))
+c = cache_traffic(only(filter(h -> h.kernel == t.kernel, hs)); traffic = t)
+c.classes        # requested sectors and L1 hits per class
+c.checks         # the two pages held against each other
+c.notes          # why a value is unknown, and how the launches were tied
+```
+
+The view is per kernel: per class at L1, per direction at L2 and at DRAM, because the counters
+are split that way. Nothing is shared out to lines or classes by proportion. On the fixture's
+private-array kernel (H100 NVL, Nsight Compute 2026.1.0, `test/fixtures/caches/`):
+
+```
+CacheTraffic: gpu_cache_private_ (1 launch)
+  the kernel alone, from empty caches: the caches were flushed before every pass (kernel replay, cache_control = :all, 5 passes)
+  launches tied by name and launch order; executed instructions 489,472 on the per-instruction page, 489,472 on the raw page
+                requested  L1 hits
+  global load      16,384        0  (0.0 %)
+  local load      993,248  935,144  (94.2 %)
+  global store      8,192        —
+  local store     524,288        —
+  L2, sectors from L1: read 74,487 (2.3 MiB), write 532,480 (16.2 MiB), atomic 0
+  DRAM: read 530.8 KiB, written 640.2 KiB (while the launches ran, not only theirs)
+  loads:   L2 reads 1 below requested − L1 hits (74,488)
+  stores:  L2 writes equal to requested (532,480)
+  atomics: L2 atomics equal to requested (0)
+```
+
+The profiler does not write its settings into the files the readers parse, so the provenance
+(`cache_control`, `replay_mode`, `counter_set`) is the caller's statement of how the collection
+was made. [`hw_counter_provenance`](@ref) builds it from the keywords the command was built with,
+defaults included, so the two cannot differ by a retyped value; the reader still does not check
+it against the collection. Without it the view says the cache settings are unknown. A value the collection lacks is shown as unknown, with
+the reason (no traffic given, accesses the profile does not place, a metric not collected), never
+as 0 or as "no traffic".
+
+### Which launches
+
+The source page has no launch ID. Each entry of [`hw_counter_instructions`](@ref) records which
+launch of its kernel name it is, the join records the launches it took (`t.ordinals`), and
+`cache_traffic` takes the raw page's launches of that name in ID order at those positions. That
+assumes the source page lists a name's launches in the raw page's ID order, which Nsight Compute
+does not document. It held in four collections of one step of a particle-in-cell code (347
+launches each, two on an H100 NVL with Nsight Compute 2026.1.0 and two on an A100 PCIe with
+2026.3.1; their output is not in the repository): the k-th launch of every name on one page had
+the executed-instruction count of the k-th on the other to within 0.45 %.
+
+Name and order cannot establish that two pages are of one collection, and `cache_traffic` refuses
+only what it can detect: different names, a traffic that does not record its launches, more
+launches joined than the raw page has of the name, launches of the name from more than one
+process or device (the order is per process, and such collections are not supported), and,
+when the raw page has `smsp__inst_executed.sum` (`:traffic` collects it), executed-instruction
+totals of the selected launches more than 1 % apart from the traffic's. The tolerance is a
+keyword, `executed_tolerance`; 1 % is about twice the largest difference measured between the
+two pages of one collection, 8 in 1,767 instructions (0.45 %) in a reduction launch of the
+particle-in-cell step above, whose work depends on timing; a smaller launch can differ by more.
+Without that counter the launches are tied by name and order only, and the result says so
+(`c.tie`, `c.notes[:tie]`). Two collections of the same work execute the same instructions, so
+pages of two such runs pass. A directory that holds reports of several runs under one name can
+also give the source page of another run than the raw page: [`hw_counter_source_command`](@ref)
+with `name` takes the newest report; pass the report's path to be sure.
+
+### The checks
+
+Requested sectors, L1 hits and L2 counts describe one flow, so they are held against each
+other, per direction because L2 has no address space. The two sides do not count exactly the
+same population: the L1 hit counters count LSU loads (`l1tex__t_sectors_pipe_lsu_mem_*`), the
+L2 counts everything the L2 received from the L1TEX unit, and the static classifier files
+texture, surface and `LDGSTS` loads under global loads. A joined kernel that executed such a
+load has no load check (`missing`, with that reason). Measured with `(:traffic, :caches)` in one
+collection on an H100 NVL (sm_90, Nsight Compute 2026.1.0), an H100 PCIe (sm_90, 2026.3.1) and an
+A100 PCIe 40 GB (sm_80, 2026.3.1), on the probe kernels behind this page (stream, tables,
+gathers, misaligned and spaced loads, private arrays, spills, the call ABI, predicated loads,
+reductions and atomics, paired and misaligned stores) and on one Float32 step of a 3D
+particle-in-cell code (347 launches of 32 kernels). The outputs of those runs are not in the
+repository; the fixture holds seven of the probe kernels on the H100 NVL.
+
+| check | the model expects | measured |
+|---|---|---|
+| `loads`: L2 reads minus (requested loads − L1 hits) | ≤ 0 | A100: 0 in every launch (twice 21 probe launches; the 323 of the particle step's 347 launches that load). H100 NVL and H100 PCIe: 0, or below where many SMs read the same sectors at once: −9,584 of 16,896 for the fixture's table, −20,385 to −20,803 in three runs of a 256 MiB gather (H100 NVL), −0.39 % summed over the particle step's 323 launches with loads (0 in 219 of them); and a few sectors below in the private-array kernel of the recaptures, −1 (H100 NVL, the fixture) and −3 (H100 PCIe), which is not explained |
+| `stores`: L2 writes minus requested stores | ≤ 0 | 0, or below where two requests wrote parts of one sector: two warps writing alternate words of the same sectors (no word written twice), the probe's `cache_pair_store`: L2 received 9.2 % fewer write sectors than requested (H100 NVL; the fixture), 11.5 % fewer (H100 PCIe), 31.3 % fewer (A100), and never fewer than the distinct sectors (half the requested); a store shifted by one word, which two warps share at each boundary, −1.4 % (H100 NVL), −1.9 % to −2.1 % (H100 PCIe), −12.6 % (A100); stencil kernels of the particle step up to −17 % |
+| `atomics`: L2 atomic and reduction sectors minus requested atomics | 0 | 0 for a reduction, an atomic with return and a reduction onto 64 words, on all three cards; the particle step has no global atomics |
+
+The H100 deficit in loads fits the L2 Request Coalescer, which in Nsight Compute's description
+"processes incoming requests for L2 and tries to coalesce read requests before forwarding them
+to the L2 cache" (Profiling Guide, units). Nsight Compute lists its metrics (`lrc__*`) for gh100
+and none for ga100, in both 2026.1.0 and 2026.3.1. In the global-only kernels the deficit was
+within 8 % of `lrc__request_sectors_op_read_coalescing_achieved_type_hardware`, a counter from
+other passes (gather 20,580 against 20,800; the probe's small gather 11,474 against 11,472): that
+fits the explanation, it does not establish it. No NVIDIA text explains the store deficit, and
+where the sectors of two requests are merged (in L1 or after it) is not established; it was
+seen only where two requests wrote parts of one sector.
+
+A value outside what the model expects is printed and warned about. It is inconsistent with the
+model and does not say why: other launches or passes than the join's, and other traffic on the
+device during the collection, are among the causes; the Profiling Guide says that "GPU engines
+other than the one measured by a metric (display, copy engine, video encoder, video decoder,
+etc.) potentially access shared resources during profiling. Such chip-global shared resources
+include L2, DRAM, PCIe, and NVLINK." With 15 cache counters next to `:traffic` (eight passes on
+the A100) the loads check of private-array kernels moved by up to 6 % in either direction between
+runs; with the eight of `:caches` it was 0 in every launch on that card. Collect the two presets
+alone.
+
+The check the per-line table first suggests, that the L1 sector counter of a class equals the
+sectors the class requested, held on both H100 cards and not on the A100. On the H100 cards it
+was exact in every class of every launch, the particle step included on the H100 NVL. On the A100
+the L1 counter fell short for loads whose requests share sectors: −8.5 % for a misaligned load,
+−0.6 % for the local loads of a private array, −4.0 % summed over the particle step's global
+loads, −9.1 % in one launch. In the global-only kernels the missing sectors equalled the L2 reads
+minus the L1 misses: the counter skipped sectors that still went to L2. The H100 PCIe ran the same
+Nsight Compute version as the A100 and was exact, so the difference is not the tool version; the
+driver, the allocations and the collection history were not controlled, so the cause is not
+established beyond that. The view takes the requested sectors from the per-instruction page and
+the L1 hits from the cache counters, and leaves the L1 sector and miss counters out.
+
+### The cache state the passes started from
+
+How a collection treats the caches decides what the view describes, so the result carries the
+collection's `cache_control`, `replay_mode` and replay passes per launch, and its `show` names the
+case. The test: an 8 MiB table written by one launch and read by the next (collections of five
+launches, the write, two reads and two others, with 20 metrics; their output is not in the
+repository).
+
+| collection | the read of the table | describes |
+|---|---|---|
+| kernel replay, `cache_control = :all` (the default) | every L2 read from L1 a miss, 8.0 MiB read from DRAM (A100 and H100 NVL) | the kernel alone, from empty caches |
+| kernel replay, `cache_control = :none`, 5 passes (A100) and 4 (H100 NVL) | 28,832 L2 read misses of 262,144 (A100), 31,328 (H100 NVL), with 8.0 MiB read from DRAM in both | not one cache state: the L2 misses and the DRAM reads disagree |
+| application replay, `cache_control = :none` | 1 KiB read from DRAM (A100), 0 B (H100 NVL) | the kernel inside its step |
+
+The Profiling Guide gives the mechanism: kernel replay saves the memory a kernel can access
+before the first pass and restores what it writes before each later one, "If NVIDIA Nsight
+Compute determines that only a single replay pass is necessary to collect the requested metrics,
+no save-and-restore is performed at all", and "application replay also allows to disable Cache
+Control". So under kernel replay without cache control one pass sees the caches as the work
+before the launch left them, while with several passes the passes can have started from
+different cache states, as in the table; `cache_traffic` says which from the pass count and warns
+in the second case (and when the pass count is not known). Under application replay each pass is
+a run of the application, and the launch sees the caches as that run's earlier work left them,
+which is the same in every run only as far as the application's work is. `(:traffic, :caches)`
+under application replay took nine passes per launch on the A100 and passed both checks; it was
+not run on the H100 cards.
+
+### DRAM
+
+`dram_read_bytes` and `dram_write_bytes` are what DRAM did while the launches ran. Their sum
+equalled the `:memory` preset's `dram__bytes.sum` in all 61 launches compared on both cards
+(collections of the probe kernels with both counters; not in the repository; the fixture does not
+have `dram__bytes.sum`). Neither is the launch's own traffic in a simple way.
+
+**Reads can exceed the sectors L2 was asked for.** A kernel reading one `Float32` every *s* bytes
+asks for one sector per thread. DRAM bytes read divided by 32 B times the sectors L2 received
+from L1 (1.00: one 32-byte sector read from DRAM per sector requested), from empty caches
+(collections of the probe kernels on each card, with the `:caches` counters and in some runs
+more; their output is not in the repository):
+
+| card, Nsight Compute | L2 fetch granularity limit (bytes) | *s* = 32 B | 64 B | 96 B | 128 B to 512 B |
+|---|---|---|---|---|---|
+| A100 PCIe, 2026.3.1 | 32 (set) | 1.00 | 1.00 | 1.00 | 1.00 |
+| A100 PCIe, 2026.3.1 | 64 (default) | 1.00 | 2.00 | 2.00 | 2.00 |
+| A100 PCIe, 2026.3.1 | 128 (set) | 1.00 | 2.00 | 3.00 | 4.00 |
+| H100 NVL, 2026.1.0, and H100 PCIe, 2026.3.1 | 64 (default; also set to 64 on the H100 NVL) | 1.00 | 2.00 | 2.50 | 3.00 |
+| H100 NVL, 2026.1.0, and H100 PCIe, 2026.3.1 | 32 or 128 (set) | 1.00 | 2.00 | 3.00 | 4.00 |
+
+The limit is the context's, which the CUDA driver API documents as "CU_LIMIT_MAX_L2_FETCH_GRANULARITY
+controls the L2 cache fetch granularity. Values can range from 0B to 128B. This is purely a
+performance hint and it can be ignored or clamped depending on the platform."
+([CUDA driver API, Context Management, `cuCtxSetLimit`](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__CTX.html);
+it read 64 by default on all three cards). On the A100 the table matches the limit's values: as if
+a sector that misses brings its 32, 64 or 128 B block. The H100 cards did not follow them: at the
+default the counters fit 64 B blocks for sectors found missing in the first L2 partition and
+128 B for those fetched across the fabric to the other, and setting 32 B gave 128 B blocks; why is
+not established, and a hint the driver may ignore or clamp does not explain it. A gather through a
+random permutation read 2.47 times the sectors L2 received from L1 on the H100 NVL and 1.80 times
+on the A100. With ECC on (both cards here), a store that writes part of a sector also reads it:
+the Profiling Guide says "If ECC is enabled, L2 write requests that partially modify a sector
+cause a corresponding sector load from DRAM", and a kernel storing one `Float32` per sector read
+94 % of those sectors from DRAM on both cards. A kernel with no load can therefore read DRAM; ECC
+off was not tried.
+
+**Writes are not the launch's stores.** L2 keeps written sectors and writes them back when it
+evicts them, during this launch or a later one, and the tool's own save and restore of memory
+passes through it too. Stored bytes against DRAM writes, from empty caches (the same kind of
+collections). The columns differ in what else was allocated and launched, which is the point:
+the same fill wrote different amounts.
+
+| fill | H100 NVL, 2026.1.0 | A100 PCIe, 2026.3.1, in a run with 4 GiB of other arrays and launches before it | A100, nothing else allocated | A100, next to an unused 4 GiB buffer |
+|---|---|---|---|---|
+| 4 MiB | 0 B | 117 % | 0 B | 0 B |
+| 32 MiB | 19 % | 102 % | 46 % | 105 % |
+| 1 GiB | 97.5 % | 98.4 % | | |
+
+So read a kernel's DRAM writes as what reached DRAM while it ran, not as what it produced.
+
+### What the view leaves out, and why
+
+Each of these was a candidate; kernels with known answers showed that it does not count what
+its name suggests, so it is not in the view. The descriptions are those of `ncu --query-metrics`
+(identical in 2026.1.0 and 2026.3.1); the measurements are from collections of the probe kernels
+(not in the repository).
+
+- **L2 hits and misses.** `lts__t_sectors_srcunit_tex_op_read_lookup_miss` is "# of LTS sectors
+  from unit L1TEX for reads that missed", and the Profiling Guide classifies a sector access as a
+  hit "if the tag is present and the sector-data is present within the cache line". Measured: on
+  the A100, reads 64 B or more apart gave misses equal to the lookups with the fetch-granularity
+  limit at 32 B, twice the lookups at 64 B and four times at 128 B, so the count of misses
+  exceeded the lookups, as if it counted the sectors a miss fetched. A miss in the partition the
+  request reached first was not a DRAM read: under application replay the read of the table above
+  had 68,000 L2 misses from L1 and read nothing from DRAM (H100 NVL). Write lookups were reported
+  as hits whether or not the line could have been there. A hit rate built from these is not a
+  share of reads L2 served.
+- **The L2 counters of all sources.** `lts__t_sectors_op_read` is "# of LTS sectors for reads"
+  from every source, and on parts with two L2 partitions the fabric between them is one ("The LTC
+  fabric is the communication fabric for the L2 cache partitions"; the Profiling Guide's L2 table
+  has an "L2 Fabric Total" row). A stream of `Float64` whose L1 sent 4,194,304 read sectors
+  counted 6,290,873 L2 reads on the H100 NVL: 2,095,272 from the fabric, and 1,297 from no source
+  this collection splits out, which are not explained.
+- **An L2 hit rate.** The `:l2` preset's ratio is over all lookups, write lookups reported as hits
+  (item 9 of [Reading the counters](@ref)); the view adds none, so it cannot disagree with that one.
+- **L1 hits of stores and atomics.** The Profiling Guide's L1 table says "Atomics and reductions
+  are passed through to the L2 cache", and L1 passed every store sector on as well: in a kernel
+  whose local-store lookups hit L1 97 % of the time, all 8,634,368 store sectors reached L2 (A100
+  PCIe, Nsight Compute 2026.3.1). A store's hit or miss says nothing about traffic.
+- **The L1 sector and miss counters of loads.** On the A100 they skipped sectors of requests that
+  share sectors (above); the requested sectors and the L1 hits give the same flow on all three
+  cards.
+
+### A step of a particle-in-cell code
+
+One Float32 step of the 3D particle-in-cell case of the stress test that motivated this view, from
+empty caches, summed over its 347 launches (323 of them load from global or local memory; the
+other rows count all 347). The outputs of these runs are not in the repository.
+
+| | H100 NVL, Nsight Compute 2026.1.0 | A100 PCIe, 2026.3.1 |
+|---|---|---|
+| requested loads (global + local) | 38.0 GiB | 38.0 GiB |
+| of which L1 hits | 19.6 GiB | 19.7 GiB |
+| L2 reads from L1 | 18.3 GiB | 18.3 GiB |
+| L2 writes from L1 | 24.4 GiB | 24.5 GiB |
+| DRAM read / written | 15.9 / 17.1 GiB | 15.8 / 20.2 GiB |
+| replay passes per launch with `(:traffic, :caches)` | 5 | 6 |
+
+The two columns differ in card and in tool version, so they do not isolate either. A second
+collection of the same step on the H100 NVL, with the L1 sector counters added to these, gave the
+same sums to within 0.3 %.
+
+Its flux kernel with a private array requested 62.2 M sectors of local loads in one launch, of
+which L1 served 99.4 %, and 56.0 M sectors of local stores, all of which reached L2: with its
+global stores that is 3.0 GiB written to L2 and 2.6 GiB written to DRAM in one launch (A100). The
+per-line table shows where those local accesses are; this view shows that they leave the SM.
+
+### Limits of the cache view
+
+- **NVIDIA only.** `cache_traffic` refuses an AMD collection. What AMD's counters offer was read,
+  not run: a `rocprofv3 -L` listing of an MI350X (gfx950) has L1 (TCP) totals per direction and
+  its requests to L2 by kind (`TCP_TCC_READ_REQ_sum`, `TCP_TCC_WRITE_REQ_sum`, the atomic ones),
+  L2 (TCC) requests, hits and misses (`TCC_HIT_sum`, `TCC_MISS_sum`, "UC reads count as misses"),
+  "Total number of 32B data sectors in read requests" (`TCC_READ_SECTORS`, and the write and
+  atomic ones), and requests to memory in 32-byte units (`TCC_EA0_RDREQ_DRAM_32B`, "Number of
+  32-byte TCC/EA read requests due to DRAM traffic, 1 64-byte request will be counted to 2,
+  128-byte as 4", and `TCC_EA0_WRREQ_WRITE_DRAM_32B`, with atomic requests counted by other
+  counters). The listing describes none of them as split by address space or per instruction.
+  Whether they would add up to a chain like the one above was not examined.
+- **Three cards, two tool versions.** sm_90 with Nsight Compute 2026.1.0 and 2026.3.1, sm_80
+  with 2026.3.1. Other architectures and versions are not covered; the pass counts are the
+  tool's grouping for these versions.
+- **The checks are of the summed launches.** A deficit in one launch can hide an excess in
+  another; build the view per launch (a traffic of one launch) to check each.
+- **The fixture is one card.** The CPU suite runs the view on the H100 NVL capture; the hardware
+  suite asserts the known answers on each card it runs on, and skips its measured half when NVML
+  lists another compute process on the device (it reads that list every 0.2 s, which does not see
+  a short-lived process or other engines' work).

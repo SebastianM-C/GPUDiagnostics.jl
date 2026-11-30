@@ -335,6 +335,48 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         end
         @test occursin("FOUR counters", COUNTER_SETS[:amd][:l2].notes) && occursin("per-WAVE", COUNTER_SETS[:amd][:issue].notes)
         @test occursin("EVENT counts", COUNTER_SETS[:amd][:memory].notes) && occursin("per-THREAD", COUNTER_SETS[:nvidia][:fp64].notes)
+        # NVIDIA's L2 ratio is over every lookup, and write lookups were reported as hits: the note must not sell it as a
+        # read hit rate, and must say what it does not explain
+        @test occursin("write lookups were reported as hits", COUNTER_SETS[:nvidia][:l2].notes) && occursin("not explained", COUNTER_SETS[:nvidia][:l2].notes) && occursin("not a read hit rate", COUNTER_SETS[:nvidia][:l2].notes)
+    end
+
+    @testset "provenance from the command's keywords" begin
+        flag(exec, name) = exec[findfirst(==(name), exec) + 1]
+        # one source: for every combination the command line and the provenance state the same settings
+        for kw in ((;), (; cache_control = :none), (; replay_mode = :application, cache_control = :none), (; clock_control = :base))
+            exec = hw_counter_command(NsightCompute(), `julia run.jl`; dir = "o", name = "p", timeout_s = nothing, kw...).exec
+            prov = hw_counter_provenance(NsightCompute(); kw...)
+            @test (flag(exec, "--clock-control"), flag(exec, "--cache-control"), flag(exec, "--replay-mode")) ==
+                (prov["clock_control"], prov["cache_control"], prov["replay_mode"])
+            @test prov["counter_set"] == "issue"                                  # the default preset of the command
+        end
+        @test hw_counter_provenance(NsightCompute()) ==
+            Dict("counter_set" => "issue", "clock_control" => "none", "cache_control" => "all", "replay_mode" => "kernel")
+        # the keywords of the command that say nothing about the collection are accepted, so one set serves both calls
+        opts = (; set = (:traffic, :caches), dir = "o", name = "p", executable = "/opt/ncu", timeout_s = 900, kill_after_s = 5,
+            kernel = r"k", launch_skip = 1, launch_count = 2, profile_from_start = false, target_processes = :all)
+        @test hw_counter_command(NsightCompute(), `julia run.jl`; opts...) isa Cmd
+        p = hw_counter_provenance(NsightCompute(); opts...)
+        @test p["counter_set"] == "traffic+caches" && p["cache_control"] == "all" && !haskey(p, "passes") && !haskey(p, "tool_version")
+        @test hw_counter_provenance(NsightCompute(); set = (:traffic, :traffic, :caches))["counter_set"] == "traffic+caches"   # as collected: each once
+        # presets that are not collected are not claimed: explicit metrics, or ncu sections alone
+        @test !haskey(hw_counter_provenance(NsightCompute(); metrics = ["smsp__inst_executed.sum"]), "counter_set")
+        @test !haskey(hw_counter_provenance(NsightCompute(); section_set = :detailed), "counter_set")
+        @test hw_counter_provenance(NsightCompute(); set = :l2, section_set = :detailed)["counter_set"] == "l2"
+        # the readers take it as it is, and the pass count still comes from the collection
+        f = joinpath(@__DIR__, "fixtures", "traffic", "probe_raw_sm90.csv")
+        h = first(hw_counter_kernels(f; provenance = hw_counter_provenance(NsightCompute(); set = :traffic, cache_control = :none)))
+        @test (h.provenance["counter_set"], h.provenance["cache_control"], h.provenance["replay_mode"]) == ("traffic", "none", "kernel")
+        @test h.provenance["passes"] == 5
+        # rocprofv3: the preset only; its command line carries no setting the output lacks
+        @test hw_counter_provenance(RocprofV3(); set = :fp64, kernel_trace = false) == Dict("counter_set" => "fp64")
+        # the same refusals as the command
+        @test_throws "does not accept the keyword(s) cache_control" hw_counter_provenance(RocprofV3(); cache_control = :none)
+        @test_throws "does not accept the keyword(s) kernel_trace" hw_counter_provenance(NsightCompute(); kernel_trace = false)
+        @test_throws "invalid cache_control" hw_counter_provenance(NsightCompute(); cache_control = :some)
+        @test_throws "replay_mode must be" hw_counter_provenance(NsightCompute(); replay_mode = :range)
+        @test_throws ArgumentError hw_counter_provenance(NsightCompute(); cache_control = "all")
+        @test_throws "unknown nvidia counter set :nope" hw_counter_provenance(NsightCompute(); set = :nope)
     end
 
     @testset "ncu sections, window, stall and limiter presets" begin
@@ -349,6 +391,39 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test "--metrics" ∉ exec(; sections = ["WarpStateStats"]) && "--metrics" ∉ exec(; sections = ("WarpStateStats",))
         @test after(exec(; section_set = "full", set = :stalls), "--metrics") == join(COUNTER_SETS[:nvidia][:stalls].metrics, ',')
         @test after(exec(; section_set = :detailed, metrics = ["dram__bytes.sum"]), "--metrics") == "dram__bytes.sum"
+        # several presets in one run: the union of their metrics, in the order given, each metric once
+        both = unique([COUNTER_SETS[:nvidia][:traffic].metrics; COUNTER_SETS[:nvidia][:caches].metrics])
+        @test length(both) < length(COUNTER_SETS[:nvidia][:traffic].metrics) + length(COUNTER_SETS[:nvidia][:caches].metrics)   # the duration is in both
+        @test after(exec(; set = (:traffic, :caches)), "--metrics") == join(both, ',') == after(exec(; set = [:traffic, :caches]), "--metrics")
+        @test after(exec(; set = :caches), "--metrics") == join(COUNTER_SETS[:nvidia][:caches].metrics, ',')     # one symbol as before
+        @test after(exec(; set = (:caches,)), "--metrics") == after(exec(; set = :caches), "--metrics")
+        for bad in ((:traffic, :nope), (:traffic, "caches"), (), Symbol[])
+            @test_throws ArgumentError exec(; set = bad)
+        end
+        @test_throws "unknown nvidia counter set :nope" exec(; set = [:caches, :nope])
+        amd = hw_counter_command(RocprofV3(), `true`; dir = "o", name = "p", set = (:issue, :l2), timeout_s = nothing).exec
+        pmc = amd[(findfirst(==("--pmc"), amd) + 1):(findfirst(==("--output-format"), amd) - 1)]
+        @test pmc == unique([COUNTER_SETS[:amd][:issue].metrics; COUNTER_SETS[:amd][:l2].metrics])                # on both vendors' collectors
+        @test_throws "unknown amd counter set :caches" hw_counter_command(RocprofV3(), `true`; dir = "o", name = "p", set = (:issue, :caches))
+        # the readers keep a combination as one provenance string, named as the command collects it: each preset once,
+        # each one the vendor has, in the order given
+        @test GPUDiagnostics._counter_provenance(Dict("counter_set" => (:traffic, :caches)))["counter_set"] == "traffic+caches"
+        @test GPUDiagnostics._counter_provenance(Dict("counter_set" => :traffic))["counter_set"] == "traffic"
+        @test GPUDiagnostics._counter_provenance(Dict("counter_set" => (:traffic, :traffic, :caches)); vendor = :nvidia)["counter_set"] == "traffic+caches"
+        @test_throws "unknown nvidia counter set :nope" GPUDiagnostics._counter_provenance(Dict("counter_set" => [:traffic, :nope]); vendor = :nvidia)
+        @test_throws "unknown amd counter set :caches" GPUDiagnostics._counter_provenance(Dict("counter_set" => (:issue, :caches)); vendor = :amd)
+        @test_throws ArgumentError GPUDiagnostics._counter_provenance(Dict("counter_set" => ("traffic+caches",)))   # several are Symbols
+        @test_throws ArgumentError GPUDiagnostics._counter_provenance(Dict("cache_control" => (:all, :none)))   # only counter_set takes several
+        # one preset passes its metric vector through as it is (no deduplication), as before several could be given
+        @test GPUDiagnostics._preset_metrics(:nvidia, :traffic) === COUNTER_SETS[:nvidia][:traffic].metrics
+        @test GPUDiagnostics._preset_metrics(:nvidia, (:traffic, :traffic)) == COUNTER_SETS[:nvidia][:traffic].metrics
+        # the :caches preset: L1 load hits per space, L2 sectors from L1 per operation, DRAM bytes per direction
+        ca = COUNTER_SETS[:nvidia][:caches]
+        @test ca.metrics == ["gpu__time_duration.sum"; GPUDiagnostics._NCU_CACHES] && length(GPUDiagnostics._NCU_CACHES) == 8
+        @test all(m -> startswith(m, "l1tex__t_sectors_pipe_lsu_mem_") && endswith(m, "_op_ld_lookup_hit.sum") ||
+            startswith(m, "lts__t_sectors_srcunit_tex_op_") || startswith(m, "dram__bytes_"), GPUDiagnostics._NCU_CACHES)
+        @test !any(m -> occursin("lookup_miss", m) || occursin("hit_rate", m) || occursin("ltcfabric", m), ca.metrics)   # left out: see the notes
+        @test ca.passes == 1 && occursin("6 with :traffic", ca.validated_on[2]) && occursin("cache_traffic", ca.notes) && !haskey(COUNTER_SETS[:amd], :caches)
         @test "--profile-from-start" ∉ exec()
         @test after(exec(; profile_from_start = false), "--profile-from-start") == "off"
         for bad in ((; section_set = "a b"), (; sections = [""]), (; sections = "WarpStateStats"), (; sections = ["a,b"]))
@@ -596,6 +671,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         fx(f) = joinpath(@__DIR__, "fixtures", "traffic", f)
         ics = hw_counter_instructions(fx("probe_source_sm90.csv"))
         @test [first(split(ic.kernel, '(')) for ic in ics] == ["gpu_traffic_gather_", "gpu_traffic_call_", "traffic_spill"]
+        @test all(ic -> ic.ordinals == [1], ics)        # each the first (only) launch of its name
         g, c, sp = ics
         @test (length(g), length(c), length(sp)) == (40, 784, 240) && all(ic -> ic.launches == 1, ics)
         @test g.offsets[1:3] == [0, 16, 32] && all(ic -> issorted(ic.offsets) && allunique(ic.offsets), ics)
@@ -640,6 +716,11 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             @test length(t) == 3 && all(ic -> ic.launches == 2, t) && executed(t[1]) == 2 * 819_200
             @test t[1]["memory_access_size_type"] == g["memory_access_size_type"]
             @test length(hw_counter_instructions(twice)) == 6 && all(ic -> ic.launches == 1, hw_counter_instructions(twice))
+            # which launch of its name each entry is: the second copy of a kernel is its second launch; a combined entry holds both
+            @test [ic.ordinals for ic in hw_counter_instructions(twice)] == [[1], [1], [1], [2], [2], [2]]
+            @test all(ic -> ic.ordinals == [1, 2], t)
+            # the join records the launches it took
+            @test memory_traffic(instruction_mix(read(fx("gather_sm90.sass"), String), :nvidia), hw_counter_instructions(twice)).ordinals == [1, 2]
         end
         # the raw page is not the source page
         @test_throws ArgumentError hw_counter_instructions(joinpath(@__DIR__, "fixtures", "ncu", "fp64_ncu.csv"))
@@ -709,6 +790,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test_throws "the listing has 40 instructions, the profile 240" memory_traffic(mg, ics[3])
         @test_throws "no kernel of the collection has this code" memory_traffic(mg, ics[2:3])
         other_name = InstructionCounters("another_kernel(int)", 1, ics[1].offsets, ics[1].instructions, ics[1].counters, ics[1].values, ics[1].labels)
+        @test isempty(other_name.ordinals)            # 0.8.0's constructor: which launch it is, is not known
         @test_throws r"2 kernels of the collection have this code and it does not tell them apart: `gpu_traffic_gather_\(Compiler[^`]*…`, `another_kernel\(int\)`" memory_traffic(mg, [ics[1], other_name])
         @test memory_traffic(mg, [ics[1], other_name]; kernel = "gather").kernel == ics[1].kernel                 # ... a name selects
         @test memory_traffic(mg, [ics[1], other_name]; kernel = r"^another").kernel == "another_kernel(int)"
@@ -721,9 +803,28 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test GPUDiagnostics._ncu_plain_name("k(Val<(bool)true, (unsigned int)7, (int)-2>, f(int), (int)x)") == "k(Val<true, (unsigned int)7, -2>, f(int), (int)x)"
         @test memory_traffic(mg, ics; kernel = r"CartesianIndices<1, Tuple").kernel == ics[1].kernel
         @test_throws "has a name that matches" memory_traffic(mg, ics; kernel = r"CartesianIndices<\(int\)1, Tuple")
-        # launches of one kernel are joined one by one and summed
-        twice = memory_traffic(mg, [ics[1], ics[1]])
+        # launches of one kernel are joined one by one and summed (the second launch: the same counts, its own ordinal)
+        g1 = ics[1]
+        second = InstructionCounters(g1.kernel, 1, g1.offsets, g1.instructions, g1.counters, g1.values, g1.labels, [2])
+        twice = memory_traffic(mg, [g1, second])
         @test (twice.launches, twice.executed, twice.samples) == (2, 2 * tg.executed, 2 * tg.samples) && twice.memory == map(x -> 2x, tg.memory)
+        # the launches joined: the ordinals of the inputs; unknown when one input does not know its own, alone or in a sum
+        @test (tg.ordinals, twice.ordinals) == ([1], [1, 2]) && isempty(memory_traffic(mg, [ics[1], other_name]; kernel = r"^another").ordinals)
+        unknown = InstructionCounters(g1.kernel, 1, g1.offsets, g1.instructions, g1.counters, g1.values, g1.labels)    # 0.8.0's constructor
+        mixed = memory_traffic(mg, [g1, unknown])
+        @test mixed.launches == 2 && isempty(mixed.ordinals)
+        # the same launch twice is refused; ordinals enter checked: positive, each once, one per launch (or none)
+        @test_throws "launch 1 of gpu_traffic_gather_ is given more than once" memory_traffic(mg, [g1, g1])
+        for (o, launches) in (([0], 1), ([-1], 1), ([1, 1], 2), ([1], 2), ([1, 2], 1))
+            @test_throws ArgumentError InstructionCounters(g1.kernel, launches, g1.offsets, g1.instructions, g1.counters, g1.values, g1.labels, o)
+            @test_throws ArgumentError MemoryTraffic(tg.kernel, launches, tg.executed, tg.samples, tg.accesses, tg.memory, tg.unclassified, tg.line_info, o)
+        end
+        o = [1]
+        kept = MemoryTraffic(tg.kernel, 1, tg.executed, tg.samples, tg.accesses, tg.memory, tg.unclassified, tg.line_info, o)
+        o[1] = 7
+        @test kept.ordinals == [1]                                      # a copy: the caller's vector does not change it
+        old = MemoryTraffic(tg.kernel, tg.launches, tg.executed, tg.samples, tg.accesses, tg.memory, tg.unclassified, tg.line_info)
+        @test isempty(old.ordinals) && old.memory == tg.memory          # 0.8.0's constructor still builds one
         @test [(a.executed, a.accessed, a.sectors, a.bytes) for a in twice.accesses] == [(2a.executed, 2a.accessed, 2a.sectors, 2a.bytes) for a in tg.accesses]
         # the check is over every instruction: predicate and opcode anywhere, operands on a memory instruction
         why(m) = something(GPUDiagnostics._traffic_mismatch(m, ics[1]), "")
