@@ -27,6 +27,9 @@ regenerated module PTX, which separates the call-ABI stack frame from true regis
 functions assembled out of line (what `CUDABackend(always_inline = true)` removes). The report launches nothing
 beyond what the recorded block does; the ISA dumps cost a few seconds of compiler time.
 
+`local_mem_bytes` covers spills and private arrays together; [Memory traffic by cause](memory_traffic.md)
+splits them by instruction, source line and array.
+
 ## Static instruction mix (native or cross-compiled)
 
 ```julia

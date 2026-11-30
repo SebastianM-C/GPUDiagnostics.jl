@@ -103,7 +103,8 @@ _fp64_total(c::MixCounts) = sum(c[k] for k in FP64_CLASSES)
 
 One natural loop of a kernel's control-flow graph, as listed in `InstructionMix.loops`: `header`
 (block label), `depth` (1 = outermost), `blocks`, `total` and `counts` (everything inside the
-loop, nested loops included), `exclusive_total` / `exclusive_counts` (the loop's own blocks only).
+loop, nested loops included), `exclusive_total` / `exclusive_counts` (the loop's own blocks only),
+and `memory`, the memory breakdown over [`MEMORY_CLASSES`](@ref) of everything inside the loop.
 """
 struct MixLoop
     header::String
@@ -113,6 +114,7 @@ struct MixLoop
     counts::MixCounts
     exclusive_total::Int
     exclusive_counts::MixCounts
+    memory::MemoryCounts
 end
 
 """
@@ -122,8 +124,9 @@ Result of [`instruction_mix`](@ref): the static instruction counts of one disass
 (`counts` over [`MIX_CLASSES`](@ref), `total`, `fp64`), the per-opcode histogram (`opcodes`),
 the classifier's coverage (`unclassified`, `unclassified_opcodes`, `coverage`), the parsed block
 count and the loop nest (`loops::Vector{MixLoop}`, `hot_loop::Union{Nothing, MixLoop}`,
-`hot_loop_confidence`, `llvm_loops_agree::Union{Missing, Bool}`). See [`instruction_mix`](@ref)
-for the meaning of each field.
+`hot_loop_confidence`, `llvm_loops_agree::Union{Missing, Bool}`), the memory breakdown
+(`memory` over [`MEMORY_CLASSES`](@ref), `accesses::Vector{MemoryAccess}`, `line_info`). See
+[`instruction_mix`](@ref) for the meaning of each field.
 """
 struct InstructionMix
     vendor::Symbol
@@ -139,13 +142,17 @@ struct InstructionMix
     hot_loop::Union{Nothing, MixLoop}
     hot_loop_confidence::Symbol
     llvm_loops_agree::Union{Missing, Bool}
+    memory::MemoryCounts
+    accesses::Vector{MemoryAccess}
+    line_info::Bool
 end
 
 """
     IRMix
 
-Result of [`kernel_ir_mix`](@ref): `target`, `total`, `fp64`, `counts` (over [`IR_CLASSES`](@ref))
-and `functions` (`Dict` name ⇒ counts) of the optimized LLVM IR of a kernel's job.
+Result of [`kernel_ir_mix`](@ref): `target`, `total`, `fp64`, `counts` (over [`IR_CLASSES`](@ref)),
+`functions` (`Dict` name ⇒ counts) and `allocas` (the [`IRAlloca`](@ref)s left in memory;
+`missing` when the backend's hook does not report them) of the optimized LLVM IR of a kernel's job.
 """
 struct IRMix
     target::String
@@ -153,6 +160,7 @@ struct IRMix
     fp64::Int
     counts::NamedTuple
     functions::Dict{String, <:NamedTuple}
+    allocas::Union{Missing, Vector{IRAlloca}}
 end
 
 """
@@ -303,13 +311,16 @@ struct MixBlock
     fallthrough::Bool             # control may reach the next block in layout order
     loop_note::Union{Nothing, Tuple{String, Int}}   # LLVM asm-printer loop annotation (header label, depth)
     ir_name::Union{Nothing, String}   # the IR basic-block name the asm printer comments after the label (AMD)
+    mem::Vector{_RawAccess}       # the block's memory instructions, in order
+    func::String                  # the function of the listing the block is in (entry or an out-of-line callee)
 end
 
 # AtomicExpand's fallback paths for a generic-pointer atomic: never executed for device memory.
 _is_atomic_fallback(b::MixBlock) = b.ir_name !== nothing && occursin(r"^atomicrmw\.(private|shared)", b.ir_name)
 
-# Text → blocks for vendor ∈ (:amd, :nvidia). Only the instruction stream, its labels and the
-# direct branch targets are kept; directives, debug labels, line info and metadata are skipped.
+# Text → blocks for vendor ∈ (:amd, :nvidia). Only the instruction stream, its labels, the
+# direct branch targets and the memory instructions (with their spill tags and the line tables'
+# source stacks) are kept; other directives, debug labels and metadata are skipped.
 function _parse_machine_code(text::AbstractString, vendor::Symbol)
     vendor === :amd && return _parse_amd_isa(text)
     vendor === :nvidia && return _parse_sass(text)
@@ -329,12 +340,17 @@ function _parse_amd_isa(text::AbstractString)
     ir_name = nothing
     in_metadata = false
     unlabelled = 0
+    mem = _RawAccess[]
+    stack = SourceFrame[]      # the source stack of the last `.loc`
+    func = ""                  # the function the current block is in
+    files = Dict{Int, String}()                       # the `.file` table, for a `.loc` without a comment
+    buffer_scratch = true      # false once the target is known to have architected flat scratch
     function finish!()
         (label === nothing && isempty(opcodes)) && return
         lbl = label === nothing ? "%entry" : label
         last_op = isempty(opcodes) ? "" : opcodes[end]
-        push!(blocks, MixBlock(lbl, opcodes, targets, !(last_op in _AMD_TERMINATORS), note, ir_name))
-        opcodes = String[]; targets = String[]; note = nothing; ir_name = nothing
+        push!(blocks, MixBlock(lbl, opcodes, targets, !(last_op in _AMD_TERMINATORS), note, ir_name, mem, func))
+        opcodes = String[]; targets = String[]; note = nothing; ir_name = nothing; mem = _RawAccess[]
         return
     end
     for raw in eachline(IOBuffer(text))
@@ -346,6 +362,16 @@ function _parse_amd_isa(text::AbstractString)
             in_metadata = false; continue
         end
         in_metadata && continue
+        m = match(r"^\s*\.amdgcn_target\s+\"[^\"]*-(gfx\w+)\"", line)
+        if m !== nothing     # gfx94x, gfx95x, gfx11 and later address scratch with `scratch_*` only
+            buffer_scratch = !occursin(r"^gfx(9[45]|1[1-9])", m[1])
+            continue
+        end
+        m = match(_AMD_FILE, line)
+        if m !== nothing
+            files[parse(Int, m[1])] = m[2] === nothing || isabspath(m[3]) ? String(m[3]) : joinpath(m[2], m[3])
+            continue
+        end
         m = match(r"^([.\w$]+):", line)
         is_label = m !== nothing && !startswith(line, " ") && !startswith(line, "\t")
         if is_label && occursin(r"^\.L(tmp|func_begin|func_end)\d+$", m[1])
@@ -353,6 +379,7 @@ function _parse_amd_isa(text::AbstractString)
         elseif is_label
             finish!()
             label = m[1]
+            _is_function_label(label) && (func = _function_name(label); stack = SourceFrame[])
             ir_name = (n = match(_AMD_IR_NAME, line)) === nothing ? nothing : String(n[1])
         elseif (m = match(_AMD_UNLABELLED_BLOCK, line)) !== nothing
             finish!()
@@ -372,10 +399,17 @@ function _parse_amd_isa(text::AbstractString)
             continue
         end
         (is_label || startswith(something(label, ""), "%bb.") && isempty(opcodes) && occursin(_AMD_UNLABELLED_BLOCK, line)) && continue
+        m = match(_AMD_LOC, line)
+        if m !== nothing
+            stack = _amd_loc_stack(parse(Int, m[2]), m[3], get(files, parse(Int, m[1]), nothing))
+            continue
+        end
         m = match(r"^\s+([a-z][a-z0-9_]*)\b(.*)$", line)
-        m === nothing && continue          # directives (\t.loc …), comments, YAML
+        m === nothing && continue          # other directives, comments, YAML
         op = m[1]
         push!(opcodes, op)
+        a = _amd_access(op, m[2], stack; buffer_scratch)
+        a === nothing || push!(mem, a)
         if startswith(op, "s_cbranch") || op == "s_branch"
             operands = split(m[2], ';')[1]
             t = match(r"(\.L[\w.$]+)", operands)
@@ -391,7 +425,7 @@ end
 # its comment annotations with runs of thousands of spaces (`STL.64 [R1+0xc48], R62 ␣…␣
 # (*"SpillRefill"*) ;`), and a lazy operand group before a `\s*;?\s*$` tail backtracks
 # quadratically across them, into PCRE's match limit on a large kernel.
-const _SASS_INSTR = r"^\s*/\*[0-9a-f]+\*/\s+(?:(@!?U?P[0-9T])\s+)?([A-Z][A-Z0-9_.]*)([^;]*)"
+const _SASS_INSTR = r"^\s*/\*([0-9a-f]+)\*/\s+(?:(@!?U?P[0-9T])\s+)?([A-Z][A-Z0-9_.]*)([^;]*)"
 
 function _parse_sass(text::AbstractString)
     blocks = MixBlock[]
@@ -399,27 +433,45 @@ function _parse_sass(text::AbstractString)
     opcodes = String[]
     targets = String[]
     fall = true
+    mem = _RawAccess[]
+    stack = SourceFrame[]      # the inlining chain of the last `//## File` group, innermost first
+    in_group = false
+    func = ""                  # the function the current block is in
+    sections = 0               # `.text.<name>:` labels seen: offsets restart in each code section
     function finish!()
         (label === nothing && isempty(opcodes)) && return
         # code after an unconditional terminator without a label: reachable by nothing
         lbl = label === nothing ? "%bb." * string(length(blocks)) : label
-        push!(blocks, MixBlock(lbl, opcodes, targets, fall, nothing, nothing))
-        opcodes = String[]; targets = String[]; fall = true
+        push!(blocks, MixBlock(lbl, opcodes, targets, fall, nothing, nothing, mem, func))
+        opcodes = String[]; targets = String[]; fall = true; mem = _RawAccess[]
         return
     end
     for raw in eachline(IOBuffer(text))
         line = rstrip(raw)
         isempty(line) && continue
+        # `--print-line-info-inline`: one `//## File` line per frame before the instructions it covers
+        m = match(_SASS_LINE, line)
+        if m !== nothing
+            in_group || (stack = SourceFrame[]; in_group = true)
+            push!(stack, SourceFrame((String(m[1]), parse(Int, m[2]))))
+            continue
+        end
         m = match(r"^([.\w$]+):\s*$", line)
         if m !== nothing
             finish!()
             label = m[1]
+            _is_function_label(label) && (func = _function_name(label); stack = SourceFrame[]; in_group = false)
+            startswith(label, ".text.") && (sections += 1)
             continue
         end
         m = match(_SASS_INSTR, line)
         m === nothing && continue
-        pred, op, operands = m[1], m[2], strip(m[3])
+        offset, pred, op, operands = (sections > 1 ? missing : parse(Int, m[1]; base = 16)), m[2], m[3], strip(m[4])
         push!(opcodes, op)
+        in_group = false
+        # `@!PT LDS RZ, [RZ]` is ptxas padding: a never-true predicate, no access
+        a = pred in ("@!PT", "@!UPT") ? nothing : _sass_access(op, operands, (!isempty(stack) && stack[1].line == 0) ? SourceFrame[] : stack, offset)
+        a === nothing || push!(mem, a)
         base = split(op, '.')[1]
         unconditional = pred === nothing || pred == "@PT" || pred == "@UPT"
         if base in ("BRA", "JMP")
@@ -605,7 +657,24 @@ prints it) or `:nvidia` (SASS as `nvdisasm --print-code` prints it). Fields:
   present and agree with the CFG analysis (AMD), `:medium` when the CFG has a single
   dominant outer loop (≥ 2× the next), `:low` otherwise, `:none` without loops;
 - `llvm_loops_agree` — `true`/`false` when LLVM annotations were present, else `missing`
-  (the listing carries none, so the check cannot be made).
+  (the listing carries none, so the check cannot be made);
+- `memory` — the memory instructions by address space, direction and spill tag, over
+  [`MEMORY_CLASSES`](@ref) (`hot_loop.memory` and every loop's `memory` for the loops): the
+  data-moving instructions of the `mem_*` and `lds` classes, split by where the data lives
+  (not the scalar and constant loads of `smem`, the cross-lane `ds_*` permutes, ptxas's
+  `@!PT LDS` padding or cache maintenance). `local_*` is
+  NVIDIA local memory / AMD scratch, and its `spill_*` subset is what the register allocator
+  tagged (nvdisasm's `(*"SpillRefill"*)`, the AMDGPU printer's `; N-byte Folded Spill/Reload`).
+  The untagged rest, `local_load - spill_load`, is private arrays, call-ABI stack slots and
+  copies of kernel parameters indexed at run time, and in a very large function also stack
+  slots the allocator fills without the tag (see [`MEMORY_CLASSES`](@ref)). AMD
+  atomic-expansion fallback blocks are left out, as in `atomic_fallback`;
+- `accesses` — every one of those instructions as a [`MemoryAccess`](@ref), with its source
+  stack when the listing carries line information (nvdisasm `--print-line-info-inline`, the
+  AMDGPU printer's `.loc` comments), its offset in the code and the function it is in;
+  [`memory_sites`](@ref) groups them by source line;
+- `line_info` — whether any memory instruction carries a source stack (a kernel compiled at
+  debug level 0, `julia -g0`, has none).
 """
 function instruction_mix(text::AbstractString, vendor::Symbol)
     blocks = _parse_machine_code(text, vendor)
@@ -616,6 +685,8 @@ function instruction_mix(text::AbstractString, vendor::Symbol)
     unclassified_opcodes = Dict{String, Int}()
     block_counts = [_is_atomic_fallback(b) ? _fallback_counts(length(b.opcodes)) : _count_classes(b.opcodes, vendor, unclassified_opcodes)
         for b in blocks]
+    # the fallback paths' scratch/LDS accesses never execute for device memory: not traffic
+    block_memory = [_is_atomic_fallback(b) ? _zero_memory() : _memory_counts(b.mem) for b in blocks]
     total_counts = reduce(_add_counts, block_counts; init = _zero_counts())
     total = sum(total_counts)
     unclassified = sum(values(unclassified_opcodes); init = 0)
@@ -627,8 +698,9 @@ function instruction_mix(text::AbstractString, vendor::Symbol)
         excl = setdiff(bodies[l.header], (bodies[g] for g in nested)...)
         c = reduce(_add_counts, (block_counts[i] for i in l.body); init = _zero_counts())
         ce = reduce(_add_counts, (block_counts[i] for i in excl); init = _zero_counts())
+        mc = reduce(_add_memory, (block_memory[i] for i in l.body); init = _zero_memory())
         (; header = blocks[l.header].label, depth = l.depth, blocks = length(l.body),
-            total = sum(c), counts = c, exclusive_total = sum(ce), exclusive_counts = ce,
+            total = sum(c), counts = c, exclusive_total = sum(ce), exclusive_counts = ce, memory = mc,
             _index = l.header, _body = l.body)
     end
     filter!(l -> !(l.total <= 2 && l.total == l.counts.control + l.counts.other), loops)
@@ -642,10 +714,21 @@ function instruction_mix(text::AbstractString, vendor::Symbol)
         agree === false ? :low :
         (length(outer) == 1 || outer[1].total >= 2 * outer[2].total) ? :medium : :low
 
-    strip_(l) = MixLoop(l.header, l.depth, l.blocks, l.total, l.counts, l.exclusive_total, l.exclusive_counts)
+    hot_blocks = hot === nothing ? Set{Int}() : Set(hot._body)
+    accesses = MemoryAccess[]
+    for (i, b) in enumerate(blocks)
+        _is_atomic_fallback(b) && continue
+        for a in b.mem
+            push!(accesses, MemoryAccess(a.opcode, a.space, a.op, a.bytes, a.spill, b.label, i in hot_blocks, a.stack, a.offset, b.func))
+        end
+    end
+    memory = reduce(_add_memory, block_memory; init = _zero_memory())
+
+    strip_(l) = MixLoop(l.header, l.depth, l.blocks, l.total, l.counts, l.exclusive_total, l.exclusive_counts, l.memory)
     return InstructionMix(vendor, total, _fp64_total(total_counts), total_counts, opcodes,
         unclassified, unclassified_opcodes, total == 0 ? 1.0 : 1 - unclassified / total,
-        length(blocks), map(strip_, loops), hot === nothing ? nothing : strip_(hot), confidence, agree)
+        length(blocks), map(strip_, loops), hot === nothing ? nothing : strip_(hot), confidence, agree,
+        memory, accesses, any(a -> !isempty(a.stack), accesses))
 end
 
 # LLVM asm-printer loop annotations vs the CFG loops: every annotated block must lie in the
@@ -872,17 +955,27 @@ expansion. Returns `counts` (a NamedTuple over [`IR_CLASSES`](@ref), all functio
 module), `fp64` (its FP64 sum), `total`, `functions` (`Dict` name → counts, for a module that
 still has out-of-line callees) and `target`. Whole-module totals: IR loops are not attributed
 (the machine-code hot loop is the per-slot figure; the IR is for the fusion/expansion ratio).
+
+`allocas` lists every `alloca` the optimizer left in the module as an [`IRAlloca`](@ref): the
+thread-private arrays and structs that are in memory, why (an access through a run-time index,
+an address passed to a call), how they are accessed and from which source lines. They are the
+candidates behind the non-spill local accesses of [`memory_sites`](@ref), before the backend: a
+small one can still be promoted to registers there (AMD) or kept out of the stack frame
+(ptxas), and nothing but the source line ties an alloca to a machine access.
 """
 function kernel_ir_mix(backend::KA.Backend, ck::CompiledKernel; target = nothing)
     _require(backend, :ir_mix, :kernel_ir_mix)
     r = backend_kernel_ir_counts(backend, ck, target === nothing ? nothing : String(target))
     counts = reduce(_add_ir, values(r.functions); init = _zero_ir())
-    return IRMix(String(r.isa), sum(counts), sum(counts[c] for c in IR_FP64_CLASSES), counts, r.functions)
+    allocas = haskey(r, :allocas) ? r.allocas : missing   # a backend predating the alloca list: unknown, not none
+    return IRMix(String(r.isa), sum(counts), sum(counts[c] for c in IR_FP64_CLASSES), counts, r.functions, allocas)
 end
-"""    backend_kernel_ir_counts(backend, ck::CompiledKernel, target) -> (; functions, isa)
+"""    backend_kernel_ir_counts(backend, ck::CompiledKernel, target) -> (; functions, isa, allocas)
 
 Backend hook (`:ir_mix`, required of every GPU backend): the optimized LLVM IR of `ck`'s
 GPUCompiler job for `target`, walked with the LLVM.jl-based `_ir_counts` helper into
-`functions::Dict{String, IRCounts}` plus the `isa` string the job compiled for."""
+`functions::Dict{String, IRCounts}`, with `_ir_allocas` into `allocas::Vector{IRAlloca}`
+(optional: `IRMix.allocas` is `missing` when the hook returns none), plus the `isa` string the
+job compiled for."""
 backend_kernel_ir_counts(b::KA.Backend, ck::CompiledKernel, target) =
     throw(BackendUnsupported(b, :ir_mix, :kernel_ir_mix))

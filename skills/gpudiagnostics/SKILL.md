@@ -13,7 +13,7 @@ julia -e 'using GPUDiagnostics; println(pkgdir(GPUDiagnostics))'   # then read <
 ```
 
 Pages (`docs/src/`): `capabilities.md`, `device_timing.md`, `telemetry.md`, `peaks_probes.md`,
-`resources_mix.md`, `hw_counters.md`, `report.md`, `porting.md`, `caveats.md`; the docstrings are in
+`resources_mix.md`, `memory_traffic.md`, `hw_counters.md`, `report.md`, `porting.md`, `caveats.md`; the docstrings are in
 `src/*.jl` and the hardware suite in `test/gpu/runtests.jl`. The rendered site
 (https://sebastianm-c.github.io/GPUDiagnostics.jl/dev/) is for humans. Everything dispatches on the
 KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
@@ -30,6 +30,7 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
 | Run was slow on a rented box, GPU numbers look fine | `host_snapshot(backend)`: Julia threads vs the cgroup CPU quota, BLAS threads, driver / runtime versions; `warnings` is data | `peaks_probes.md` |
 | Need per-dispatch hardware counters on AMD or NVIDIA | `hw_counter_command` wraps the process, `hw_counters` parses, `hw_counter_derived` returns per-dispatch columns; `hw_counter_summary` reduces them. Check architecture and measurement denominators. | `hw_counters.md` |
 | "Which kernels of the step hold the time and what limits each" (NVIDIA) | `hw_counter_command(...; section_set = :detailed, profile_from_start = false)` (or `set = :limiter`) with `hw_counter_window(backend) do … end` around steady-state steps; `hw_counter_by_kernel(csv)` → share, throughputs, top stalls, `limiter` per kernel | `hw_counters.md` |
+| A kernel touches local memory / scratch: spills or private arrays, and which lines | `kernel_instruction_mix(backend, ck)`: `.memory` / `.hot_loop.memory` (`local_*` with its tagged `spill_*` subset), `memory_sites(m; hot_loop = true)` per Julia line; `m.ir.allocas` says which array is in memory and why (`:dynamic_index`, `:escapes`). Static: code, not execution; cross-compiles too | `memory_traffic.md` |
 | Need the results in a manifest / table | `diagnostics_dict(x; prefix)` per result; `GPUTelemetry` is a Tables.jl table | `report.md` |
 
 ## Rules an agent gets wrong without being told
@@ -44,8 +45,18 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
 - **Static counts are code, not execution.** `kernel_instruction_mix(...).total` includes cold
   exception paths; `.hot_loop.counts` is the per-iteration floor, nested loops counted once.
 - **`atomic_fallback` is not spill traffic.** It is the private/shared address-space path LLVM emits
-  for an atomic on a generic pointer; an address-space-1 pointer removes it. `local_mem_bytes` /
-  `scratch_bytes` from `kernel_resources` is the spill figure.
+  for an atomic on a generic pointer; an address-space-1 pointer removes it.
+- **Local memory is not the same as spills.** `local_mem_bytes` / `scratch_bytes` from `kernel_resources` covers spills
+  AND private arrays / call-ABI stack. ptxas's `spill_store_bytes` vs `stack_frame_bytes` (NVIDIA)
+  and `mix.memory.spill_*` vs `local_*` (both vendors; spills are the compiler-tagged subset) tell
+  them apart.
+  ptxas's `spill_*_bytes` are the entry function's; `callee_spill_*_bytes` and
+  `exception_helper_spill_*_bytes` cover the functions that were not inlined, and the three add up to
+  the mix's tagged bytes for the same compilation. Zero `spill_*` with non-zero ptxas spill bytes
+  suggests the listing has no tags (the two come from separate compilations). When an alloca `escapes` to a device
+  function, that function reads it through `generic_*` accesses, which the `local_*` counts leave
+  out (`spaces = (:local, :generic)` lists them, without saying which go to that array);
+  `functions = !is_exception_helper` drops the exception path's code. A static share is not an executed share.
 - **`compute_util` is per-vendor.** NVML = fraction of time any kernel was resident; amdgpu = closer to
   SM busy. Compare within a vendor only. `thread_fill_occupancy` is a static upper bound.
 - **Read busy medians.** `<col>_busy_mean` / `_busy_median` (rows with `compute_util ≥ 0.5`), not window

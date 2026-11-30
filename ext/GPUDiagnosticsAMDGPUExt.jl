@@ -310,13 +310,13 @@ end
 # Typed IR count: the optimized module of the same job, walked with AMDGPU's LLVM.jl.
 function GD.backend_kernel_ir_counts(::ROCBackend, ck::GD.CompiledKernel{<:RecordedKernel}, target)
     job, isa = _mix_job(ck, target)
-    functions = _with_target_libs(target === nothing) do
+    walked = _with_target_libs(target === nothing) do
         _GPUC.JuliaContext() do ctx
             ir, _ = _GPUC.compile(:llvm, job)
-            GD._ir_counts(LLVM, ir)
+            (GD._ir_counts(LLVM, ir), GD._ir_allocas(LLVM, ir))
         end
     end
-    return (; functions, isa)
+    return (; functions = first(walked), allocas = last(walked), isa)
 end
 
 

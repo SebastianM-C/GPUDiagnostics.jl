@@ -67,12 +67,15 @@ end
 # ---- instruction mix
 function diagnostics_dict(m::InstructionMix; prefix::AbstractString = "")
     d = _newdict()
-    for k in (:vendor, :total, :fp64, :coverage, :unclassified, :blocks, :hot_loop_confidence, :llvm_loops_agree)
+    for k in (:vendor, :total, :fp64, :coverage, :unclassified, :blocks, :hot_loop_confidence, :llvm_loops_agree, :line_info)
         _put!(d, prefix, k, getfield(m, k))
     end
     _put!(d, prefix, :loops, length(m.loops))
     for c in MIX_CLASSES
         _put!(d, prefix, c, m.counts[c])
+    end
+    for c in MEMORY_CLASSES
+        _put!(d, prefix, "mem_" * String(c), m.memory[c])
     end
     if m.hot_loop !== nothing
         h = m.hot_loop
@@ -81,6 +84,9 @@ function diagnostics_dict(m::InstructionMix; prefix::AbstractString = "")
         _put!(d, prefix, :hot_loop_depth, h.depth)
         for c in MIX_CLASSES
             _put!(d, prefix, "hot_loop_" * String(c), h.counts[c])
+        end
+        for c in MEMORY_CLASSES
+            _put!(d, prefix, "hot_loop_mem_" * String(c), h.memory[c])
         end
     end
     return d
@@ -99,6 +105,13 @@ function diagnostics_dict(m::IRMix; prefix::AbstractString = "")
     end
     for c in IR_CLASSES
         _put!(d, prefix, c, m.counts[c])
+    end
+    if !ismissing(m.allocas)     # a backend that does not report allocas: no keys, not zeros
+        _put!(d, prefix, :allocas, length(m.allocas))
+        # an alloca of run-time size has no byte count: the sum is then unknown, not smaller
+        _put!(d, prefix, :alloca_bytes, any(a -> ismissing(a.bytes), m.allocas) ? missing : sum(a -> a.bytes, m.allocas; init = 0))
+        _put!(d, prefix, :allocas_dynamic_index, count(a -> :dynamic_index in a.reasons, m.allocas))
+        _put!(d, prefix, :allocas_escaping, count(a -> :escapes in a.reasons, m.allocas))
     end
     return d
 end
@@ -202,11 +215,42 @@ function Base.show(io::IO, ::MIME"text/plain", m::InstructionMix)
                 "  loads ", lpad(l.counts.mem_load, 4))
         end
     end
+    _show_memory(io, m, cols)
     other = sort!([(k, v) for (k, v) in m.opcodes if _classify(k, m.vendor) in (:other, :unclassified)]; by = x -> -x[2])
     isempty(other) || print(io, "'other': ", join(("$k×$v" for (k, v) in other[1:min(end, 10)]), ", "))
     isempty(m.unclassified_opcodes) || print(io, "\nunclassified: ", join(("$k×$v" for (k, v) in sort!(collect(m.unclassified_opcodes); by = x -> -x[2])), ", "))
     return nothing
 end
+# The memory breakdown for the same columns as the class table (loops have `memory`; the whole
+# kernel's is `m.memory`), then the top local-memory sites.
+function _show_memory(io, m::InstructionMix, cols)
+    mems = map(cols) do (nm, _)
+        nm == "total (static)" ? m.memory :
+        nm == "hot loop" ? m.hot_loop.memory :
+        nm == "hot loop excl." ? nothing :
+        (i = findfirst(l -> startswith(nm, l.header * " "), m.loops); i === nothing ? nothing : m.loops[i].memory)
+    end
+    keep = [i for (i, mm) in enumerate(mems) if mm !== nothing]
+    nz = [c for c in MEMORY_CLASSES if !endswith(String(c), "_bytes") && any(mems[i][c] != 0 for i in keep)]
+    isempty(nz) && return nothing
+    w(nm) = max(16, length(nm) + 2)
+    println(io, "memory instructions by space (static; spill ⊆ local):")
+    println(io, rpad("", 14), join(lpad(first(cols[i]), w(first(cols[i]))) for i in keep))
+    for c in nz
+        println(io, rpad(String(c), 14), join(lpad(string(mems[i][c]), w(first(cols[i]))) for i in keep))
+    end
+    sites = memory_sites(m)
+    if !isempty(sites)
+        println(io, "local-memory sites", m.line_info ? "" : " (no line information in the listing)", ":")
+        for r in sites[1:min(end, 8)]
+            println(io, "  ", rpad(r.site, 40), " ", lpad(r.accesses, 4), " accesses (", r.loads, " ld, ", r.stores, " st",
+                r.spills > 0 ? ", $(r.spills) spill" : "", ")", r.hot_loop > 0 ? ", $(r.hot_loop) in the hot loop" : "")
+        end
+        length(sites) > 8 && println(io, "  … ", length(sites) - 8, " more (memory_sites)")
+    end
+    return nothing
+end
+
 Base.show(io::IO, m::KernelInstructionMix) = print(io, "KernelInstructionMix(", m.name, " for ", m.target,
     m.native ? "" : " (cross-compiled)", ": ", m.total, " instructions, fp64 ", m.fp64,
     m.hot_loop === nothing ? "" : ", hot loop $(m.hot_loop.total)", ")")
@@ -224,7 +268,25 @@ Base.show(io::IO, m::IRMix) = print(io, "IRMix(", m.target, ": ", m.total, " IR 
 function Base.show(io::IO, ::MIME"text/plain", m::IRMix)
     println(io, "IRMix (optimized LLVM IR for ", m.target, "): ", m.total, " ops in ", length(m.functions), " functions, fp64 ", m.fp64)
     _show_counts(io, m.counts, IR_CLASSES)
+    if !ismissing(m.allocas) && !isempty(m.allocas)
+        println(io, "allocas left in memory (", length(m.allocas), "):")
+        for a in m.allocas[1:min(end, 10)]
+            site = _alloca_site(a)
+            println(io, "  ", rpad(isempty(a.name) ? "(unnamed)" : a.name, 18), " ", rpad(a.type, 22), " ", lpad(_fmt_bytes(a.bytes), 8), "  ",
+                isempty(a.reasons) ? "constant offsets" : join(a.reasons, ", "),
+                isempty(a.escapes) ? "" : " → " * join(a.escapes, ", "), site === nothing ? "" : "  at " * _site_string(site),
+                "  in ", first(a.function_name, 32), length(a.function_name) > 32 ? "…" : "")
+        end
+        length(m.allocas) > 10 && println(io, "  … ", length(m.allocas) - 10, " more")
+    end
     return nothing
+end
+# The site to name for an alloca: its first access through a run-time index, else its first
+# access, else the first call its address is passed to.
+function _alloca_site(a::IRAlloca)
+    isempty(a.sites) && return nothing
+    i = something(findfirst(s -> s.dynamic && s.op !== :call, a.sites), findfirst(s -> s.op !== :call, a.sites), 1)
+    return user_frame(a.sites[i].stack)
 end
 function Base.show(io::IO, f::FP64IssueFloor)
     print(io, "FP64IssueFloor(", f.scope, ": ", f.fp64_per_slot, " FP64/slot × ", f.n_slots, " slots at ",

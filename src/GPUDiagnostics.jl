@@ -83,6 +83,7 @@ export FEATURES, supports, capabilities, BackendUnsupported,
     CompiledKernel, KernelResources, KernelOccupancy, compiled_kernels, kernel_resources,
     MIX_CLASSES, SASS_RULES, AMD_RULES, MixLoop, InstructionMix, KernelInstructionMix, FP64IssueFloor,
     instruction_mix, kernel_instruction_mix, fp64_issue_floor,
+    MEMORY_SPACES, MEMORY_CLASSES, MemoryAccess, SourceFrame, memory_sites, user_frame, is_exception_helper, IRAlloca,
     IR_CLASSES, IRMix, kernel_ir_mix,
     diagnostics_dict, GPUDIAGNOSTICS_SCHEMA,
     amd_gpu_metrics, amd_throttle_reasons, AMD_THROTTLER_BITS,
@@ -99,6 +100,7 @@ include("amd_gpu_metrics.jl")   # the amdgpu `gpu_metrics` blob: throttler state
 include("sampler.jl")      # gpu_sample sources, the telemetry child, with_gpu_sampler, gpu_telemetry_stats
 include("peakflops.jl")    # FMA-chain FP64 peak probe
 include("resources.jl")    # compile-time resource report: registers / spills / LDS / occupancy
+include("memory_access.jl")     # memory instructions by space / spill tag / source line; the IR's surviving allocas
 include("instruction_mix.jl")   # static instruction mix of the disassembly + loop nest + FP64-issue floor
 include("counter_csv.jl")
 include("hw_counters.jl")
