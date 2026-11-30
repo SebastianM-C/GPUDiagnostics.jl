@@ -49,8 +49,12 @@ _newdict() = Dict{String, Any}("gpudiagnostics_schema" => GPUDIAGNOSTICS_SCHEMA)
 # ---- KernelResources
 function diagnostics_dict(r::KernelResources; prefix::AbstractString = "")
     d = _newdict()
-    for k in (:name, :block_size, :registers, :local_mem_bytes, :shared_mem_bytes, :const_mem_bytes, :max_threads_per_block)
+    for k in (:name, :block_size, :block_size_source, :registers, :local_mem_bytes, :shared_mem_bytes, :const_mem_bytes, :max_threads_per_block)
         _put!(d, prefix, k, getfield(r, k))
+    end
+    if !isempty(r.launched_block_sizes)   # threads per block and their launch counts, most launches first
+        _put!(d, prefix, :launched_block_sizes, first.(r.launched_block_sizes))
+        _put!(d, prefix, :launched_block_size_launches, last.(r.launched_block_sizes))
     end
     if !ismissing(r.occupancy)
         o = r.occupancy

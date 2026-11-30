@@ -3,7 +3,7 @@ using GPUDiagnostics: _fma_chain_reference, _fma_chain_kernel!, _PEAK_CHAINS, _p
 using GPUDiagnostics: _static_workgroup_size, _parse_amdgpu_kernel_info, backend_wrap_kernel, _parse_ptxas_verbose
 using GPUDiagnostics: _classify, _parse_machine_code, _natural_loops, FP64_CLASSES, _ir_counts, IR_FP64_CLASSES
 import KernelAbstractions as KA
-using KernelAbstractions: CPU, Backend
+using KernelAbstractions: CPU, Backend, @kernel, @index
 using Test
 using Aqua
 import LLVM     # parses the IR fixtures; loads no extension (those also need CUDA/AMDGPU and GPUCompiler)
@@ -11,6 +11,12 @@ import LLVM     # parses the IR fixtures; loads no extension (those also need CU
 # A KA backend with no vendor extension — exercises the "load CUDA.jl or AMDGPU.jl" fallbacks.
 struct NoVendorBackend <: Backend end
 include("conformance.jl")
+
+# A dynamic KernelAbstractions kernel, for the launch-geometry prediction on the CPU backend.
+@kernel function cpu_geo!(out)
+    I = @index(Global, Linear)
+    @inbounds out[I] = 1
+end
 
 # Stand-in for the LLVM.jl surface `GPUDiagnostics._ir_counts` uses (see the IR walker testset).
 module FakeLLVM
@@ -547,6 +553,109 @@ end
             (; active_blocks_per_sm = 0, warp_size = 32, max_threads_per_sm = 0, shared_mem_per_sm = 0)
         @test ismissing(kernel_resources(FakeZeroCapGPU(), ck).occupancy)
         @test length(kernel_resources(() -> nothing, FakeGPU(); pattern = "StaticSize")) == 1
+
+        # where the block size comes from
+        @test r.block_size_source === :static && isempty(r.launched_block_sizes) && r2.block_size_source === :given
+        @test occursin("(static)", sprint(show, r)) && occursin("the static workgroup size", txt)
+        choose = GPUDiagnostics._choose_block_size
+        @test choose((;)) == (256, :assumed)
+        @test choose((; suggested = 768)) == (768, :suggested)
+        @test choose((; launched = 384, suggested = 768)) == (384, :launched)
+        @test choose((; predicted = 700, launched = 384, suggested = 768)) == (700, :predicted)
+        @test choose((; static = 128, predicted = 700, launched = 384)) == (128, :static)
+        @test choose((; given = 64, static = 128)) == (64, :given)
+        @test choose((; given = nothing, static = nothing, launched = nothing, suggested = Returns(nothing))) == (256, :assumed)
+        called = Ref(false)                                   # later candidates are not computed
+        @test choose((; static = 128, suggested = () -> (called[] = true; 768))) == (128, :static) && !called[]
+        @test [s for s in BLOCK_SIZE_SOURCES] == [:given, :static, :predicted, :launched, :suggested, :assumed]
+        launch(b) = KernelLaunch(b, (10, 1, 1), 0.0, 1.0e-6, 1, 1)
+        sizes = GPUDiagnostics._launched_block_sizes
+        @test sizes([launch((768, 1, 1)), launch((96, 8, 1)), launch((1024, 1, 1)), launch((128, 1, 1))]) ==
+            [768 => 2, 1024 => 1, 128 => 1]                   # most launches first, ties to the larger
+        @test isempty(sizes(KernelLaunch[]))
+        # a dynamic kernel: launched, suggested, predicted, assumed
+        dk = FakeKernel{typeof(closure), Tuple{ctx(KA.NDIteration.DynamicSize), typeof(closure), Int}}(closure)
+        dck = backend_wrap_kernel(dk)
+        @test dck.workgroup_size === nothing && dck.launches === nothing && dck.recording === nothing
+        @test kernel_resources(FakeGPU(), dck).block_size_source === :assumed     # no suggestion hook
+        @test kernel_resources(FakeGPU(), dck; ndrange = 1000).block_size_source === :assumed   # nor a prediction
+        GPUDiagnostics.backend_suggested_block_size(::FakeGPU, k::FakeKernel) = 640
+        rs = kernel_resources(FakeGPU(), dck)
+        @test (rs.block_size, rs.block_size_source) == (640, :suggested) && occursin("not a launch", sprint(show, MIME"text/plain"(), rs))
+        @test kernel_resources(FakeNoOccGPU(), dck).block_size_source === :assumed   # no :occupancy: the hook is not asked
+        rec = LaunchRecording(:recorded, nothing, "", 1.0, 3, Pair{String, KernelLaunch}[], 3.0e-6, 3.0e-6)
+        lck = CompiledKernel(dck.name, dck.signature, nothing, dk, [launch((384, 1, 1)), launch((384, 1, 1)), launch((512, 1, 1))], rec)
+        rl = kernel_resources(FakeGPU(), lck)
+        @test (rl.block_size, rl.block_size_source) == (384, :launched) && rl.launched_block_sizes == [384 => 2, 512 => 1]
+        @test occursin("384 ×2, 512 ×1", sprint(show, MIME"text/plain"(), rl)) && occursin("3 launches", sprint(show, lck))
+        dl = diagnostics_dict(rl; prefix = "kernel_")
+        @test dl["kernel_block_size_source"] == "launched" && dl["kernel_launched_block_sizes"] == [384, 512] &&
+            dl["kernel_launched_block_size_launches"] == [2, 1]
+        @test !haskey(diagnostics_dict(rs), "launched_block_sizes") && diagnostics_dict(rs)["block_size_source"] == "suggested"
+        rg = kernel_resources(FakeGPU(), lck; block_size = 128)          # given, and the launches still listed
+        @test rg.block_size_source === :given && rg.launched_block_sizes == [384 => 2, 512 => 1]
+        GPUDiagnostics.backend_predicted_block_size(::FakeGPU, c::CompiledKernel{<:FakeKernel}, nd::Tuple) = prod(nd) < 768 ? prod(nd) : 768
+        rp = kernel_resources(FakeGPU(), lck; ndrange = (10, 10))
+        @test (rp.block_size, rp.block_size_source) == (100, :predicted)
+        @test kernel_resources(FakeGPU(), lck; ndrange = 5000).block_size == 768
+        @test kernel_resources(FakeGPU(), ck; ndrange = 5000).block_size_source === :static   # static wins
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; ndrange = (10, 0))
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; ndrange = 2.5)
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; block_size = -1)
+        # the launch-geometry prediction: what it refuses, and a static size answered without the backend
+        geo = GPUDiagnostics._ka_launch_block_size
+        never(n) = error("the tuning is not asked for a static size")
+        sk = CompiledKernel("k", "sig", 128, FakeKernel{typeof(sin), Tuple{ctx(KA.NDIteration.StaticSize{(128,)}), Int}}(sin))
+        @test geo(CPU(), sk, (1000,), never; checked = true) == 128
+        @test_throws ArgumentError geo(CPU(), sk, (10, 10), never; checked = true)     # compiled for one dimension
+        notka = CompiledKernel("k", "sig", nothing, FakeKernel{typeof(sin), Tuple{Int}}(sin))
+        @test_throws ArgumentError geo(CPU(), notka, (1000,), never; checked = true)   # not a KernelAbstractions kernel
+        @test_throws ArgumentError geo(CPU(), dck, (1000,), never; checked = true)     # a closure that carries state
+        # an unchecked KernelAbstractions version: no prediction, and the kernel's layout is not read, so
+        # nothing throws for a layout reason (an invalid ndrange still throws, in kernel_resources)
+        dyn1 = CompiledKernel("k", "sig", nothing, FakeKernel{typeof(sin), Tuple{ctx(KA.NDIteration.DynamicSize), Int}}(sin))
+        @test all(c -> geo(CPU(), c..., never; checked = false) === nothing,
+            ((dyn1, (1000,)), (sk, (1000,)), (sk, (10, 10)), (notka, (1000,)), (dck, (1000,))))
+        @test GPUDiagnostics._ka_geometry_checked() == (v"0.10.7" <= pkgversion(KA) <= v"0.10.9")
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; ndrange = (10, 0), block_size = 64)
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; ndrange = 2.5, block_size = 64)
+        @test (@test_logs (:warn, r"the ndrange was not used, the block size is assumed") kernel_resources(FakeNoOccGPU(), dck; ndrange = 1000)).block_size_source === :assumed
+        @test_logs kernel_resources(FakeGPU(), ck; ndrange = 5000)                      # used or overruled by a static size: no warning
+        # the real dynamic path, with a stand-in for the backend's tuning: KernelAbstractions' launch
+        # functions on its CPU backend, which re-partitions the tuned threads with its own workgroup rule
+        function cpu_geo_kernel(nd)
+            obj = cpu_geo!(CPU())
+            sized = KA.sizes_only(obj)
+            r, wgs, iterspace, _ = KA.launch_config(sized, nd, nothing)
+            mode = KA.select_launch(sized, wgs, iterspace)
+            c = KA.mkcontext(obj, r, iterspace, mode; subgroups = KA.kernel_subgroups(obj))
+            TT = Tuple{typeof(c), Vector{Int}}
+            return CompiledKernel("gpu_cpu_geo!", string(TT), nothing, FakeKernel{typeof(obj.f), TT}(obj.f)), mode
+        end
+        asked = Int[]
+        tune(n) = (push!(asked, n); min(n, 768))
+        if GPUDiagnostics._ka_geometry_checked()
+            for nd in ((100,), (7, 5000), (100, 100, 100))
+                ckd, mode = cpu_geo_kernel(nd)
+                @test geo(CPU(), ckd, nd, tune) == prod(KA.launch_workgroupsize(CPU(), mode, min(prod(nd), 768), nd))
+            end
+            @test asked == [100, 35_000, 1_000_000]                   # the tuning is asked with the ndrange's size
+            @test geo(CPU(), first(cpu_geo_kernel((100,))), (100,), tune) == 100
+            @test geo(CPU(), first(cpu_geo_kernel((100,))), (100,), Returns(nothing)) === nothing   # no tuning answer
+            @test_throws ArgumentError geo(CPU(), first(cpu_geo_kernel((100,))), (10, 10), tune)  # another specialization
+        else
+            @test geo(CPU(), first(cpu_geo_kernel((100,))), (100,), tune) === nothing && isempty(asked)
+        end
+        # 0.8 constructors keep working
+        old = KernelResources("k", "sig", 256, 24, 0, 0, missing, 1024, missing, Dict{String, Any}())
+        @test old.block_size_source === :given && old.launched_block_sizes == Pair{Int, Int}[]
+        @test CompiledKernel("k", "sig", 256, nothing).launches === nothing
+        typed = CompiledKernel{Symbol}("k", "sig", 256, :kern)
+        @test typed isa CompiledKernel{Symbol} && typed.kernel === :kern && typed.launches === nothing && typed.recording === nothing
+        @test occursin("not recorded: cupti_in_use", sprint(show, CompiledKernel("k", "sig", nothing, nothing, nothing,
+            LaunchRecording(:not_recorded, :cupti_in_use, "x", 0.0, 0, Pair{String, KernelLaunch}[], missing, missing))))
+        @test occursin("block 384×1×1", sprint(show, launch((384, 1, 1))))
+        @test occursin("not recorded", sprint(show, LaunchRecording(:not_recorded, :nested, "", 0.0, 0, Pair{String, KernelLaunch}[], missing, missing)))
     end
 
     @testset "static instruction mix: classifiers, parsers, loop nest, FP64 floor" begin

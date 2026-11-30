@@ -9,7 +9,9 @@ and implements the hooks behind them. `:devices` / `:device_props` / `:telemetry
 generics of the device API plus `gpu_sampler_sources` (and a `sampler_source(::Val{kind}, …)` for a new
 source kind); `:events` is `gpu_event` / `gpu_elapsed`; `:kernel_inventory` is `backend_record_kernels`
 (with `backend_wrap_kernel` if the kernel record is shaped differently); `:resources` / `:occupancy` are
-`backend_kernel_attributes` / `backend_kernel_occupancy` (+ optional `backend_kernel_isa_info`);
+`backend_kernel_attributes` / `backend_kernel_occupancy` (+ optional `backend_kernel_isa_info`,
+`backend_suggested_block_size` and `backend_predicted_block_size`, without which a dynamic kernel's
+report falls back to recorded launches or an assumed size);
 `:native_mix` is `backend_kernel_machine_code`; `:ir_mix` is `backend_kernel_ir_counts`, the one hook
 every GPU backend should have (a GPUCompiler job over LLVM IR). The `backend_*` names are public API,
 documented in their docstrings, not exported.
@@ -22,6 +24,8 @@ backend_wrap_kernel
 backend_kernel_attributes
 backend_kernel_occupancy
 backend_kernel_isa_info
+backend_suggested_block_size
+backend_predicted_block_size
 backend_kernel_machine_code
 backend_kernel_ir_counts
 backend_versions

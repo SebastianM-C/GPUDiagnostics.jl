@@ -4,7 +4,7 @@
 cks = compiled_kernels(backend; pattern = r"_my_driver!") do   # kernels this block compiled or launched
     my_driver!(state)
 end
-r = kernel_resources(backend, only(cks))                    # at the kernel's static workgroup size
+r = kernel_resources(backend, only(cks))                    # r.block_size_source says which block size (below)
 r.registers, r.local_mem_bytes, r.shared_mem_bytes           # per-thread regs, spill/stack bytes, LDS/block (missing if unreported)
 r.occupancy.active_blocks_per_sm, r.occupancy.fraction       # the runtime's occupancy calculator (missing without one)
 r.isa                                                        # AMD: sgpr/vgpr/spill counts, compiler occupancy
@@ -29,6 +29,77 @@ beyond what the recorded block does; the ISA dumps cost a few seconds of compile
 
 `local_mem_bytes` covers spills and private arrays together; [Memory traffic by cause](memory_traffic.md)
 splits them by instruction, source line and array.
+
+## Which block size the occupancy is for
+
+Occupancy depends on the block size, and a KernelAbstractions kernel with a dynamic workgroup size
+does not have one: the backend chooses it at each launch, from the kernel, the `ndrange` of the launch
+and the backend's `prefer_blocks`. Every report says where its size came from, in `r.block_size_source`
+(printed next to the size, written by `diagnostics_dict` as `block_size_source`). Without a `block_size`
+keyword the first of these that exists is used ([`BLOCK_SIZE_SOURCES`](@ref)):
+
+| source | the block size | when |
+|---|---|---|
+| `:given` | the `block_size` keyword | always, when passed |
+| `:static` | the static workgroup size (`@kernel` launched as `k(backend, 256)`) | KA kernels with one |
+| `:predicted` | what a launch over the `ndrange` keyword gets | CUDA and AMD, a dynamic KA kernel, `ndrange` passed |
+| `:launched` | the size of most of the kernel's recorded launches (ties: the larger) | launches recorded (CUDA) |
+| `:suggested` | the runtime's suggestion: `launch_configuration(fun).threads` on CUDA, `min(HIP.launch_configuration(fun).groupsize, HIP.max_threads_per_block(fun))` on AMD | CUDA and AMD |
+| `:assumed` | 256 | otherwise |
+
+```julia
+r = kernel_resources(backend, ck; ndrange = (100, 100, 100))   # :predicted: the launch of ck over that ndrange
+r = kernel_resources(backend, ck)                              # :launched when ck holds launches, else :suggested
+r.launched_block_sizes                                         # threads per block => launches, e.g. [768 => 12, 1024 => 3]
+```
+
+Every source describes a launch that requests no dynamic shared memory: the occupancy is computed
+without it, also for `:launched` (the records' dynamic shared memory is not read). A kernel that
+requests some at launch has a lower occupancy than the report says.
+
+`:suggested` is not a launch. CUDA.jl's KernelAbstractions backend starts from that size, then bounds it by
+the number of items and spreads it over the dimensions of the `ndrange` (per-dimension limits 1024 × 1024
+× 64). With `prefer_blocks = true` it divides the items by the number of blocks the occupancy API asks for,
+rounding the threads per block up, which aims at that many blocks but can give fewer: 200 items for 132
+blocks give 2 threads per block and 100 blocks. A launch over a one-dimensional range of at least as many
+items as the suggestion, with `prefer_blocks = false`, gets the suggested size; other ranges get other
+sizes. The hardware suite launches two kernels (a light one, and one with 64 live accumulators) over 19
+shapes (1 to 4 dimensions, 1 to 10⁷ items), with `prefer_blocks` off and on: its log (an info line, not
+asserted) counts the launched size differing from the suggestion in 52 of these 76 cases on an A100 PCIe
+and on an H100 NVL, and in 46 on an RTX 4080 SUPER (CUDA.jl 6.5.1, KernelAbstractions 0.10.9).
+
+`ndrange` makes the size exact for one launch you know: the launch of a dynamic kernel over that `ndrange`
+that passes no `workgroupsize`, the one the backend tunes. It calls the functions a KernelAbstractions
+launch calls: KernelAbstractions' iteration space, launch mode and launch geometry, with the backend's
+tuning, the function its `KernelInterface.launch_configuration` evaluates (CUDA.jl's
+`CUDAKernels.launch_threads` with the `prefer_blocks` of the backend you pass; AMDGPU.jl's
+`ROCKernels.launch_threads`). When the entry also holds recorded launches, the prediction is used: you
+asked for that launch. An `ndrange` that would launch another specialization of the kernel (another
+number of dimensions, or a linear instead of an N-dimensional launch) throws an `ArgumentError`, and so
+does an invalid one (not integers, an empty dimension), also next to `block_size`.
+
+The prediction replays non-exported functions of KernelAbstractions' launch path, so it is made only
+with the KernelAbstractions versions it was checked against, 0.10.7 to 0.10.9
+(`GPUDiagnostics._KA_GEOMETRY_CHECKED`). What ran: 0.10.9 with CUDA.jl 6.5.1, where the hardware suite
+asserts the prediction equal to the recorded launch for the 76 cases above; 0.10.7 with AMDGPU.jl on an
+MI350X, where the investigation below (a script, not this code) matched the same rule. 0.10.8 has the
+same launch files and was not run. With another version, or on a backend without a prediction, the
+`ndrange` is not used: the report falls back to the next source and a warning says so (a number that is
+silently wrong would be worse than none). The hardware suite runs its sweep with the version check
+bypassed, and fails on a version outside the range with a message to extend it once the sweep passes.
+
+On AMD the suggestion and the prediction come from an investigation on one card, outside the
+repository: an AMD Instinct MI350X (gfx950) with AMDGPU.jl 2.12.0, ROCm_Runtime 10.1.1,
+KernelAbstractions 0.10.7 and KernelInterface 0.4.6. There HIP suggested 1024 for each of the six
+kernels tried, including one with a static workgroup of 128, whose maximum threads per block is 128
+(hence the cap). The workgroup size each launch read with `@groupsize()` matched AMDGPU.jl's
+`launch_threads` spread over the dimensions by KernelInterface's `threads_to_workgroupsize` for all
+twelve dynamic shapes tried: 100 → 100, 2²⁰ → 1024, 100 × 100 → 100 × 10, 3 × 2000 → 3 × 341, 64³ →
+64 × 16 × 1, 230 × 4 × 7 → 230 × 4 × 1, 200³ → 200 × 5 × 1, among others. Occupancy there depends on the
+size: for a plain kernel 1.0 at 256 and 1024 threads, 0.9375 at 384 and 920, 0.75 at 768; for a
+register-heavy one at most 0.5, and 0.375 at 384. This package's AMD suggestion and prediction were
+written from those measurements; the ROCm section of the hardware suite checks both on eight shapes,
+and has not run on an AMD card yet. Launches are not recorded on AMD.
 
 ## Static instruction mix (native or cross-compiled)
 

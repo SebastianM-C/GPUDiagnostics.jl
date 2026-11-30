@@ -43,6 +43,12 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
   count, occupancy without a calculator); `nothing` = does not exist / not asked for (a kernel with no
   loop → `hot_loop === nothing`, `ir = false`). Never turn either into `-1` or `NaN` in stored data:
   `diagnostics_dict` omits `missing` keys, and every dict carries `gpudiagnostics_schema`.
+- **An occupancy is for one block size: check which.** `kernel_resources(b, ck).block_size_source` is
+  `:given`, `:static`, `:predicted` (for the `ndrange` you passed, CUDA and AMD), `:launched` (recorded launches, CUDA;
+  `launched_block_sizes` lists every size), `:suggested` (the runtime's suggestion: NOT a launch, and a
+  dynamic KA kernel over a multi-dimensional or small range, or with `prefer_blocks`, gets another size)
+  or `:assumed` (256). Quote an occupancy with its source; for a dynamic kernel pass `ndrange` or record launches.
+  Every source assumes no dynamic shared memory at launch.
 - **Static counts are code, not execution.** `kernel_instruction_mix(...).total` includes cold
   exception paths; `.hot_loop.counts` is the per-iteration floor, nested loops counted once.
 - **`atomic_fallback` is not spill traffic.** It is the private/shared address-space path LLVM emits

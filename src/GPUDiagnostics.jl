@@ -32,7 +32,8 @@ fallbacks so the plumbing (and its tests) run without a GPU.
 - **Compile-time resource report** — `compiled_kernels(f, backend)` records the kernels a block
   of code compiles or launches (through the compiler's lookup hook, so closures inside driver
   functions are reachable too) and `kernel_resources` reports registers, spill/stack and shared (LDS) memory, and the
-  runtime's theoretical occupancy for the block size actually launched — plus the SGPR/VGPR/
+  runtime's theoretical occupancy at a block size whose source it states (static, predicted for an
+  `ndrange`, recorded launches, the runtime's suggestion, or assumed) — plus the SGPR/VGPR/
   spill counts from the AMD ISA dump.
 - **Static instruction mix** — `kernel_instruction_mix` counts the compiled instruction stream
   (AMD ISA / NVIDIA SASS) by class — FP64 fma/add/mul/transcendental/other/packed, FP32,
@@ -80,7 +81,8 @@ export FEATURES, supports, capabilities, BackendUnsupported,
     gpu_sample, gpu_sampler_sources, sampler_source, SamplerSource, telemetry_child_main,
     with_gpu_sampler, GPUTelemetry, gpu_telemetry_stats, throttle_reasons, THROTTLE_REASON_BITS,
     measure_peak_flops, peak_flops_probe, PeakProbe, measure_gemm_flops,
-    CompiledKernel, KernelResources, KernelOccupancy, compiled_kernels, kernel_resources,
+    CompiledKernel, KernelResources, KernelOccupancy, compiled_kernels, kernel_resources, BLOCK_SIZE_SOURCES,
+    KernelLaunch, LaunchRecording, LAUNCH_NOT_RECORDED_REASONS,
     MIX_CLASSES, SASS_RULES, AMD_RULES, MixLoop, InstructionMix, KernelInstructionMix, FP64IssueFloor,
     instruction_mix, kernel_instruction_mix, fp64_issue_floor,
     MEMORY_SPACES, MEMORY_CLASSES, MemoryAccess, SourceFrame, memory_sites, user_frame, is_exception_helper, IRAlloca,
@@ -101,6 +103,7 @@ include("device_api.jl")   # generics + CPU fallbacks + LaunchTimer; vendor meth
 include("amd_gpu_metrics.jl")   # the amdgpu `gpu_metrics` blob: throttler state, MI300 residencies, per-XCD clocks
 include("sampler.jl")      # gpu_sample sources, the telemetry child, with_gpu_sampler, gpu_telemetry_stats
 include("peakflops.jl")    # FMA-chain FP64 peak probe
+include("launches.jl")     # the launch records of a recorded kernel (types)
 include("resources.jl")    # compile-time resource report: registers / spills / LDS / occupancy
 include("memory_access.jl")     # memory instructions by space / spill tag / source line; the IR's surviving allocas
 include("instruction_mix.jl")   # static instruction mix of the disassembly + loop nest + FP64-issue floor

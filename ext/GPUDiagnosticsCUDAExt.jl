@@ -298,6 +298,22 @@ function GD.backend_kernel_occupancy(::CUDABackend, k::RecordedKernel, block_siz
     end
 end
 
+# The occupancy API's block size, which CUDA.jl's KernelAbstractions backend asks for when the
+# workgroup size is dynamic (`CUDAKernels.launch_threads`).
+GD.backend_suggested_block_size(::CUDABackend, k::RecordedKernel) =
+    CUDA.context!(() -> Int(CUDA.launch_configuration(k.fun).threads), k.ctx)
+
+# The block size of a launch over `ndrange`: KernelAbstractions' launch geometry (in the package)
+# with the tuning CUDA.jl's `KI.launch_configuration` returns, `CUDAKernels.launch_threads` with the
+# backend's `prefer_blocks`, in the kernel's context.
+function GD.backend_predicted_block_size(b::CUDABackend, ck::GD.CompiledKernel{<:RecordedKernel}, ndrange::Tuple)
+    isdefined(_CC, :CUDAKernels) && isdefined(_CC.CUDAKernels, :launch_threads) || return nothing
+    fun = ck.kernel.fun
+    return CUDA.context!(ck.kernel.ctx) do
+        GD._ka_launch_block_size(b, ck, ndrange, n -> _CC.CUDAKernels.launch_threads(fun, b.prefer_blocks, n, typemax(Int)))
+    end
+end
+
 # PTX / SASS binary versions the kernel was built for, plus the `ptxas --verbose` report of a
 # regenerated compile. The driver attribute `local_mem_bytes` lumps the call-ABI stack frame
 # (arguments/returns of device functions Julia did not inline, private arrays) together with
