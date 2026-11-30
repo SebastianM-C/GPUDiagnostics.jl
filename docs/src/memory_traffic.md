@@ -183,7 +183,11 @@ the process that ran under the profiler, so the join first holds one against the
 same number of instructions, the same predicate and opcode at every offset, the same operands
 on every memory instruction. It throws otherwise. Given the whole collection it takes the
 launches whose code passes, which avoids matching names: the profiler prints a demangled
-signature, a recorded kernel has a Julia name. Each launch is joined on its own and the
+signature, a recorded kernel has a Julia name. Two specializations of one kernel can have the
+same shape: when they differ in a constant the join takes the one whose every operand matches;
+when they are the same code instruction for instruction it cannot choose, and
+`memory_traffic(m, ics; kernel = "…")` selects by a part of the profiler's name. Each launch is
+joined on its own and the
 launches are summed afterwards, because what an instruction did is a fact of one launch: whether
 any thread took its predicate, and where a generic access went.
 
@@ -259,6 +263,9 @@ contiguous run for a warp, and 16 equally likely offsets spread a warp's 64-bit 
   sm_90 with Nsight Compute 2026.1.0 and on sm_80 with 2026.3.1), so the counts agree with each
   other when a launch does the same work in every pass. The duration is the profiler's
   measurement under its own conditions (serialized launches, cache control), not a benchmark.
+  A collection of a whole solver step is slow: one step of about 360 launches of a
+  particle-in-cell code took 5 minutes to collect on the first configuration and 30 on the
+  second, against a fraction of a second unprofiled. Profile one step in a window.
   In kernels that scatter with atomics onto a shared grid, the executed instructions summed
   over the per-instruction pass and the kernel-level `smsp__inst_executed` differed by up to 1
   in 100,000, in either direction, while the memory classes and the sectors were equal. The

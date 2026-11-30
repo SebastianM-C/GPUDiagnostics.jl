@@ -119,7 +119,7 @@ _compares_operands(op::AbstractString) = (b = split(op, '.'; limit = 2)[1]; hask
 # memory instruction. Operands of other instructions are not compared: the disassembler and the
 # profiler print branch targets and annotations differently (`_sass_operand_key` removes what
 # was seen to differ, on memory instructions that is the spill tag and `.reuse`).
-function _traffic_mismatch(mix, ic::InstructionCounters)
+function _traffic_mismatch(mix, ic::InstructionCounters; strict::Bool = false)
     mix.vendor === :nvidia || return "per-instruction counters are Nsight Compute's: the mix is a $(mix.vendor) listing"
     mix.total == length(ic) || return "the listing has $(mix.total) instructions, the profile $(length(ic))"
     listing = split(mix.code, '\n')
@@ -132,7 +132,7 @@ function _traffic_mismatch(mix, ic::InstructionCounters)
         l == p && continue
         lo, lpred, lop, lrest = split(l, '\t'; limit = 4)
         po, ppred, pop, prest = split(p, '\t'; limit = 4)
-        (lo, lpred, lop) == (po, ppred, pop) && !_compares_operands(lop) && continue
+        !strict && (lo, lpred, lop) == (po, ppred, pop) && !_compares_operands(lop) && continue
         text(o, pred, op, rest) = string("`", isempty(pred) ? "" : pred * " ", op, isempty(rest) ? "" : " " * rest, "` at 0x", o)
         return "the listing has $(text(lo, lpred, lop, lrest)) where the profile has $(text(po, ppred, pop, prest))"
     end
@@ -153,7 +153,7 @@ function _measured_space(label::AbstractString, static::Symbol, sectors, local_s
 end
 
 """
-    memory_traffic(mix, ics::AbstractVector{InstructionCounters}) -> MemoryTraffic
+    memory_traffic(mix, ics::AbstractVector{InstructionCounters}; kernel = nothing) -> MemoryTraffic
     memory_traffic(mix, ic::InstructionCounters) -> MemoryTraffic
 
 Join the static memory breakdown of a kernel ([`instruction_mix`](@ref) /
@@ -172,9 +172,11 @@ place. A listing with more than one code section cannot be joined.
 
 Given the collection, the join takes every launch whose code passes, which spares matching
 names (the profiler prints a demangled signature, the recorded kernel a Julia name), joins
-each launch on its own and sums them. Launches under two different names with this code are
-an error that names them: pass the launches of one. Given one `InstructionCounters`, it joins
-that launch.
+each launch on its own and sums them. Two specializations of a kernel can pass under two
+names: when they differ in a constant, the one whose every operand matches is taken; when
+their code is the same instruction for instruction, the join cannot choose and the error
+shows where the names differ. `kernel` (a substring or a `Regex` of the profiler's name)
+selects the launches to consider. Given one `InstructionCounters`, it joins that launch.
 
 A launch needs `inst_executed` with a value on every instruction. With
 `thread_inst_executed_true`, an instruction whose predicate no thread took in a launch counts
@@ -235,15 +237,29 @@ function memory_traffic(mix, ic::InstructionCounters)
         any(m -> !isempty(m.access.stack), accesses))
 end
 
-function memory_traffic(mix, ics::AbstractVector{InstructionCounters})
+function memory_traffic(mix, ics::AbstractVector{InstructionCounters}; kernel = nothing)
+    kernel === nothing || (ics = filter(ic -> _kernel_matches(kernel, ic.kernel), ics))
+    isempty(ics) && throw(ArgumentError("memory_traffic: no launch of the collection" * (kernel === nothing ? "" : " has a name that matches $(repr(kernel))")))
     why = [_traffic_mismatch(mix, ic) for ic in ics]
     hits = findall(isnothing, why)
     isempty(hits) && throw(ArgumentError("memory_traffic: no kernel of the collection has this code. " *
         join(unique!(["$(first(split(ic.kernel, '('))): $w" for (ic, w) in zip(ics, why)]), "; ")))
     names = unique!([ics[i].kernel for i in hits])
-    length(names) == 1 || throw(ArgumentError("memory_traffic: $(length(names)) kernels of the collection have this code " *
-        "($(join((first(split(n, '(')) for n in names), ", "))): pass the launches of the one you mean"))
+    if length(names) > 1      # specializations of one shape: the one that also has every operand of the listing
+        exact = filter(i -> _traffic_mismatch(mix, ics[i]; strict = true) === nothing, hits)
+        length(unique!([ics[i].kernel for i in exact])) == 1 && (hits = exact; names = [ics[first(exact)].kernel])
+    end
+    length(names) == 1 || throw(ArgumentError("memory_traffic: $(length(names)) kernels of the collection have this code and it does " *
+        "not tell them apart: $(join(_where_names_differ(names), ", ")). Select one with `kernel` (a substring or a Regex of its name)"))
     return _sum_traffic([memory_traffic(mix, ics[i]) for i in hits])
+end
+
+# Long demangled names from where they first differ, with a little before: `…Val<___4__5…`
+function _where_names_differ(names)
+    cs = map(collect, names)
+    d = something(findfirst(j -> any(c -> j > length(c) || c[j] != cs[1][j], cs), 1:maximum(length, cs)), 1)
+    from = max(1, d - 24)
+    return [string("`", from > 1 ? "…" : "", String(c[from:min(end, d + 56)]), length(c) > d + 56 ? "…" : "", "`") for c in cs]
 end
 
 # Launches of one kernel, each joined on its own, as one result. An instruction is one entry per

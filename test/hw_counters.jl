@@ -685,7 +685,10 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test_throws "the listing has 40 instructions, the profile 240" memory_traffic(mg, ics[3])
         @test_throws "no kernel of the collection has this code" memory_traffic(mg, ics[2:3])
         other_name = InstructionCounters("another_kernel(int)", 1, ics[1].offsets, ics[1].instructions, ics[1].counters, ics[1].values, ics[1].labels)
-        @test_throws "2 kernels of the collection have this code (gpu_traffic_gather_, another_kernel)" memory_traffic(mg, [ics[1], other_name])
+        @test_throws r"2 kernels of the collection have this code and it does not tell them apart: `gpu_traffic_gather_\(Compiler[^`]*…`, `another_kernel\(int\)`" memory_traffic(mg, [ics[1], other_name])
+        @test memory_traffic(mg, [ics[1], other_name]; kernel = "gather").kernel == ics[1].kernel                 # ... a name selects
+        @test memory_traffic(mg, [ics[1], other_name]; kernel = r"^another").kernel == "another_kernel(int)"
+        @test_throws "matches \"nothing_like_it\"" memory_traffic(mg, ics; kernel = "nothing_like_it")
         # launches of one kernel are joined one by one and summed
         twice = memory_traffic(mg, [ics[1], ics[1]])
         @test (twice.launches, twice.executed, twice.samples) == (2, 2 * tg.executed, 2 * tg.samples) && twice.memory == map(x -> 2x, tg.memory)
@@ -875,6 +878,20 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             # samples that were asked for and have no value are missing, not zero
             nosamples = [(r[1:9]..., "n/a", r[11:end]...) for r in launch("Local", 0, 40)]
             @test ismissing(memory_traffic(mix, read_("nosamples.csv", ["k(int)" => nosamples])).samples)
+
+            # Two specializations with the same shape under two names. When they differ in a constant, the one whose
+            # every operand matches the listing is taken; when their code is identical, only a name can choose.
+            spec(k) = [(0x00, "LDG.E R4, [R6]"), (0x10, "IADD3 R10, R2, -0x$k, RZ"), (0x20, "EXIT")]
+            srows(k) = [(addr(0x00), spec(k)[1][2], 20, "Global", 640), (addr(0x10), spec(k)[2][2], 20 + k, "-", 640), (addr(0x20), "EXIT", 20, "-", 640)]
+            specs = hw_counter_instructions(page("specs.csv", ["k(Val<3>)" => srows(3), "k(Val<4>)" => srows(4), "k(Val<4>)" => srows(4)]))
+            for k in (3, 4)
+                ts = memory_traffic(instruction_mix(sass_listing(spec(k)), :nvidia), specs)
+                @test (ts.kernel, ts.launches, ts.executed) == ("k(Val<$k>)", k - 2, (k - 2) * (60 + k))
+            end
+            same_code = hw_counter_instructions(page("samecode.csv", ["k(Val<3>, NamedTuple<a>)" => srows(3), "k(Val<3>, NamedTuple<b>)" => srows(3)]))
+            m3 = instruction_mix(sass_listing(spec(3)), :nvidia)
+            @test_throws "does not tell them apart: `k(Val<3>, NamedTuple<a>)`, `k(Val<3>, NamedTuple<b>)`. Select one with `kernel`" memory_traffic(m3, same_code)
+            @test memory_traffic(m3, same_code; kernel = "NamedTuple<b>").kernel == "k(Val<3>, NamedTuple<b>)"
 
             # an instruction the profiler labels as a memory access and the classifier does not know is counted, not dropped;
             # its operands are still compared
