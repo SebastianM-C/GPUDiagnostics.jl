@@ -93,7 +93,7 @@ developed is marked as such:
 | NVIDIA RTX 5090 | sm_120 | hardware suite; probe; all ncu presets |
 | NVIDIA RTX 4080 SUPER | sm_89 | hardware suite; probe. v0.8.0: hardware suite without its measured part (no Nsight Compute on that machine). v0.9.0: hardware suite with launch records |
 | AMD Instinct MI300X | gfx942 | rocprofv3 presets (`fp64`, `memory`, `issue`, `occupancy`, `l2`); `gpu_metrics` v1.6 / v1.9 decode and residencies; probe under the power cap |
-| AMD Instinct MI350X | gfx950 | v0.8.0: hardware suite (static views, a two-counter collection); by hand, outside the suite: the five rocprofv3 presets collect (`amd_active_clock_GHz` reads too high there), scratch and spill cross-checks of the static memory view |
+| AMD Instinct MI350X | gfx950 | v0.8.0: hardware suite (static views, a two-counter collection); by hand, outside the suite: the five rocprofv3 presets collect (`amd_active_clock_GHz` reads too high there), scratch and spill cross-checks of the static memory view. v0.9.0: hardware suite with the suggested and predicted workgroup size (AMDGPU.jl 2.13.1, ROCm 10.2.1) |
 | AMD Radeon Pro W7900 | gfx1100 | hardware suite; `issue` and `occupancy` presets (the part has no FP64 / TA / TCP / TCC counters) |
 
 Two caveats that came out of that coverage: NVML GPM's FP64 utilization does not see the FP64 path on

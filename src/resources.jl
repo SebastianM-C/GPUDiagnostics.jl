@@ -440,8 +440,9 @@ their tuning function, inside the kernel's device scope. Throws an `ArgumentErro
 backend_predicted_block_size(::KA.Backend, ck, ndrange) = nothing
 
 # The KernelAbstractions versions the prediction below is made with. What ran: 0.10.9 with CUDA.jl,
-# where the hardware suite holds this code against recorded launches; 0.10.7 with AMDGPU.jl on an
-# MI350X, where an investigation script (not this code) matched the same rule. 0.10.8 has the same
+# where the hardware suite holds this code against recorded launches, and with AMDGPU.jl 2.13.1 on an
+# MI350X, where it holds it against the launched workgroup; 0.10.7 with AMDGPU.jl 2.12.0 on an MI350X,
+# where an investigation script (not this code) matched the same rule. 0.10.8 has the same
 # `backend_launch.jl` and `launch.jl` and was not run. It replays non-exported functions of the launch
 # path, so another version gets no prediction until the hardware suite's sweep has passed with it (the
 # suite says so): a number that is silently wrong would be worse than none.

@@ -81,9 +81,10 @@ does an invalid one (not integers, an empty dimension), also next to `block_size
 The prediction replays non-exported functions of KernelAbstractions' launch path, so it is made only
 with the KernelAbstractions versions it was checked against, 0.10.7 to 0.10.9
 (`GPUDiagnostics._KA_GEOMETRY_CHECKED`). What ran: 0.10.9 with CUDA.jl 6.5.1, where the hardware suite
-asserts the prediction equal to the recorded launch for the 76 cases above; 0.10.7 with AMDGPU.jl on an
-MI350X, where the investigation below (a script, not this code) matched the same rule. 0.10.8 has the
-same launch files and was not run. With another version, or on a backend without a prediction, the
+asserts the prediction equal to the recorded launch for the 76 cases above; 0.10.9 with AMDGPU.jl 2.13.1
+on an MI350X, where the ROCm section of the suite asserts it equal to the launched workgroup for eight
+shapes; 0.10.7 with AMDGPU.jl 2.12.0 on the same card model, where the investigation below (a script, not
+this code) matched the same rule. 0.10.8 has the same launch files and was not run. With another version, or on a backend without a prediction, the
 `ndrange` is not used: the report falls back to the next source and a warning says so (a number that is
 silently wrong would be worse than none). The hardware suite runs its sweep with the version check
 bypassed, and fails on a version outside the range with a message to extend it once the sweep passes.
@@ -98,8 +99,11 @@ twelve dynamic shapes tried: 100 → 100, 2²⁰ → 1024, 100 × 100 → 100 ×
 64 × 16 × 1, 230 × 4 × 7 → 230 × 4 × 1, 200³ → 200 × 5 × 1, among others. Occupancy there depends on the
 size: for a plain kernel 1.0 at 256 and 1024 threads, 0.9375 at 384 and 920, 0.75 at 768; for a
 register-heavy one at most 0.5, and 0.375 at 384. This package's AMD suggestion and prediction were
-written from those measurements; the ROCm section of the hardware suite checks both on eight shapes,
-and has not run on an AMD card yet. Launches are not recorded on AMD.
+written from those measurements. The ROCm section of the hardware suite checks both: the suggestion for
+a dynamic and a static-128 kernel, and the prediction against the workgroup size each launch reads for
+eight shapes. It passed on an MI350X with AMDGPU.jl 2.13.1, ROCm_Runtime 10.2.1, KernelAbstractions
+0.10.9 and KernelInterface 0.4.7 (a newer stack than the investigation's; the run's output is not in the
+repository). Other AMD architectures were not run. Launches are not recorded on AMD.
 
 ## Recording the launches (CUDA)
 
