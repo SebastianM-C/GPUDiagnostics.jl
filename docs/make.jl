@@ -22,6 +22,7 @@ makedocs(;
         "Telemetry" => "telemetry.md",
         "Measured peak and cheap probes" => "peaks_probes.md",
         "Resource report and instruction mix" => "resources_mix.md",
+        "Memory traffic by cause" => "memory_traffic.md",
         "Hardware counters" => "hw_counters.md",
         "Report layer" => "report.md",
         "Porting a backend" => "porting.md",

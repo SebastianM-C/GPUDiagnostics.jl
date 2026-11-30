@@ -48,6 +48,20 @@ end
     end
 end
 
+# A 64-element tuple read at a run-time index: a private array in local memory / scratch.
+@kernel function gpudiag_private_kernel!(out, @Const(x), @Const(idx), n_iters)
+    i = @index(Global, Linear)
+    @inbounds begin
+        t = ntuple(k -> x[i] * k, Val(64))
+        s = zero(eltype(out))
+        for j in 1:n_iters
+            s += t[((idx[i] + j) & 63) + 1]      # GPUDIAG_PRIVATE_READ
+        end
+        out[i] = s
+    end
+end
+const PRIVATE_READ_LINE = findfirst(l -> occursin("GPUDIAG_PRIVATE_" * "READ", l), readlines(@__FILE__))
+
 @testset "GPUDiagnostics on $(gpu_name(backend)) ($(gpu_arch(backend)))" begin
     n = 2^16
     x = Adapt.adapt(backend, rand(Float64, n))
@@ -156,6 +170,29 @@ end
             @test cj.config.target.dev_isa == ct
         end
         @info "instruction mix" native_total = m.total hot_loop = m.hot_loop.total confidence = m.hot_loop_confidence cross_total = mx.total unclassified = m.unclassified_opcodes
+    end
+
+    @testset "memory traffic by cause: private array, source line, alloca" begin
+        idx = Adapt.adapt(backend, rand(Int32(0):Int32(63), n))
+        outp = Adapt.adapt(backend, zeros(Float32, n)); xp = Adapt.adapt(backend, rand(Float32, n))
+        launch_private() = (gpudiag_private_kernel!(backend, 256)(outp, xp, idx, 8; ndrange = n); KernelAbstractions.synchronize(backend))
+        pck = only(compiled_kernels(launch_private, backend; pattern = r"gpudiag_private_kernel"))
+        m = kernel_instruction_mix(backend, pck)
+        @test m.line_info                                       # the default debug level's line tables reach the listing
+        @test m.hot_loop !== nothing && m.hot_loop.memory.local_load > 0
+        @test m.memory.spill_load == 0 && m.memory.local_store > 0
+        hot = memory_sites(m; hot_loop = true)
+        @test !isempty(hot) && hot[1].line == PRIVATE_READ_LINE && endswith(hot[1].file, "runtests.jl")
+        a = only(filter(a -> :dynamic_index in a.reasons, m.ir.allocas))
+        @test a.bytes == 64 * 4 && GPUDiagnostics._alloca_site(a).line == PRIVATE_READ_LINE
+        r = kernel_resources(backend, pck)
+        VENDOR == "cuda" && @test r.isa["stack_frame_bytes"] >= 256 && r.isa["spill_store_bytes"] == 0
+        VENDOR == "rocm" && @test r.isa["scratch_bytes"] >= 256 && r.isa["vgpr_spill_count"] == 0
+        # the same kernel cross-compiled keeps its line tables
+        ct = m.target == cross_target ? alt_cross_target : cross_target
+        mx = kernel_instruction_mix(backend, pck; target = ct, ir = false)
+        @test mx.line_info && mx.hot_loop.memory.local_load > 0
+        @info "memory traffic" sites = memory_sites(m) alloca = a
     end
 
     @testset "probes: launch overhead, host snapshot, warm-up" begin

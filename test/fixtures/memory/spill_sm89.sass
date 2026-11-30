@@ -1,0 +1,366 @@
+	.target	sm_89
+
+	.elftype	@"ET_EXEC"
+
+
+//--------------------- .text._Z7k_spill13CuDeviceArrayI7Float64Li1ELi1EES1_5Int32 --------------------------
+	.section	.text._Z7k_spill13CuDeviceArrayI7Float64Li1ELi1EES1_5Int32,"ax",@progbits
+	.sectioninfo	@"SHI_REGISTERS=32"
+	.align	128
+ .global _Z7k_spill13CuDeviceArrayI7Float64Li1ELi1EES1_5Int32
+ .type _Z7k_spill13CuDeviceArrayI7Float64Li1ELi1EES1_5Int32,@function
+ .size _Z7k_spill13CuDeviceArrayI7Float64Li1ELi1EES1_5Int32,(.L_x_91 - _Z7k_spill13CuDeviceArrayI7Float64Li1ELi1EES1_5Int32)
+ .other _Z7k_spill13CuDeviceArrayI7Float64Li1ELi1EES1_5Int32,@"STO_CUDA_ENTRY STV_DEFAULT"
+_Z7k_spill13CuDeviceArrayI7Float64Li1ELi1EES1_5Int32:
+.text._Z7k_spill13CuDeviceArrayI7Float64Li1ELi1EES1_5Int32:
+	//## File "/example/kernels_cuda.jl", line 5
+ /*0000*/ IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28] ;
+	//## File "/depot/packages/CUDACore/gfTex/src/device/intrinsics/indexing.jl", line 8 inlined at "/depot/packages/CUDACore/gfTex/src/device/intrinsics/indexing.jl", line 54
+	//## File "/depot/packages/CUDACore/gfTex/src/device/intrinsics/indexing.jl", line 54 inlined at "/depot/packages/CUDACore/gfTex/src/device/intrinsics/indexing.jl", line 106
+	//## File "/depot/packages/CUDACore/gfTex/src/device/intrinsics/indexing.jl", line 106 inlined at "/example/kernels_cuda.jl", line 6
+	//## File "/example/kernels_cuda.jl", line 6
+ /*0010*/ S2R R0, SR_CTAID.X ;
+ /*0020*/ IADD3 R1, R1, -0xb8, RZ ;
+ /*0030*/ S2R R3, SR_TID.X ;
+	//## File "./int.jl", line 87 inlined at "/depot/packages/CUDACore/gfTex/src/device/intrinsics/indexing.jl", line 44
+	//## File "/depot/packages/CUDACore/gfTex/src/device/intrinsics/indexing.jl", line 44 inlined at "/depot/packages/CUDACore/gfTex/src/device/intrinsics/indexing.jl", line 90
+	//## File "/depot/packages/CUDACore/gfTex/src/device/intrinsics/indexing.jl", line 90 inlined at "/example/kernels_cuda.jl", line 6
+	//## File "/example/kernels_cuda.jl", line 6
+ /*0040*/ IMAD R0, R0, c[0x0][0x0], R3 ;
+ /*0050*/ IADD3 R0, R0, 0x1, RZ ;
+	//## File "./int.jl", line 565 inlined at "./promotion.jl", line 493
+	//## File "./promotion.jl", line 493 inlined at "/example/kernels_cuda.jl", line 7
+	//## File "/example/kernels_cuda.jl", line 7
+ /*0060*/ ISETP.GT.U32.AND P0, PT, R0, c[0x0][0x188], PT ;
+	//## File "./boot.jl", line 929 inlined at "./boot.jl", line 1010
+	//## File "./boot.jl", line 1010 inlined at "./number.jl", line 7
+	//## File "./number.jl", line 7 inlined at "./promotion.jl", line 379
+	//## File "./promotion.jl", line 379 inlined at "./promotion.jl", line 404
+	//## File "./promotion.jl", line 404 inlined at "./promotion.jl", line 493
+	//## File "./promotion.jl", line 493 inlined at "/example/kernels_cuda.jl", line 7
+	//## File "/example/kernels_cuda.jl", line 7
+ /*0070*/ SHF.R.S32.HI R3, RZ, 0x1f, R0 ;
+	//## File "./int.jl", line 565 inlined at "./promotion.jl", line 493
+	//## File "./promotion.jl", line 493 inlined at "/example/kernels_cuda.jl", line 7
+	//## File "/example/kernels_cuda.jl", line 7
+ /*0080*/ ISETP.GT.AND.EX P0, PT, R3, c[0x0][0x18c], PT, P0 ;
+.L_x_89:
+	//## File "/example/kernels_cuda.jl", line 7
+ /*0090*/ @P0 EXIT ;
+	//## File "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 16 inlined at "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 13
+	//## File "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 13 inlined at "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 11
+	//## File "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 11 inlined at "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 56
+	//## File "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 56 inlined at "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 118
+	//## File "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 118 inlined at "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 112
+	//## File "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 112 inlined at "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 200
+	//## File "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 200 inlined at "/example/kernels_cuda.jl", line 8
+	//## File "/example/kernels_cuda.jl", line 8
+ /*00a0*/ IMAD.SHL.U32 R2, R0.reuse, 0x8, RZ ;
+ /*00b0*/ SHF.L.U64.HI R0, R0, 0x3, R3 ;
+ /*00c0*/ ULDC.64 UR4, c[0x0][0x118] ;
+.L_x_3:
+ /*00d0*/ STL [R1+0x58], R2 (*"SpillRefill"*);
+ /*00e0*/ IADD3 R2, P0, R2, c[0x0][0x190], RZ ;
+ /*00f0*/ IADD3.X R3, R0, c[0x0][0x194], RZ, P0, !PT ;
+ /*0100*/ LDG.E.64 R2, [R2.64+-0x8] ;
+	//## File "./int.jl", line 83 inlined at "./operators.jl", line 425
+	//## File "./operators.jl", line 425 inlined at "./range.jl", line 700
+	//## File "./range.jl", line 700 inlined at "./range.jl", line 924
+	//## File "./range.jl", line 924 inlined at "/example/kernels_cuda.jl", line 9
+	//## File "/example/kernels_cuda.jl", line 9
+ /*0110*/ IMAD.MOV.U32 R18, RZ, RZ, c[0x0][0x1b0] ;
+ /*0120*/ ISETP.GE.AND P0, PT, R18, 0x1, PT ;
+	//## File "./float.jl", line 494 inlined at "/example/kernels_cuda.jl", line 8
+	//## File "/example/kernels_cuda.jl", line 8
+ /*0130*/ DMUL R8, R2, c[0x2][0x0] ;
+ /*0140*/ DMUL R4, R2, c[0x2][0x8] ;
+.L_x_4:
+ /*0150*/ STL.64 [R1+0x48], R8 (*"SpillRefill"*);
+ /*0160*/ DMUL R6, R2, c[0x2][0x10] ;
+.L_x_5:
+ /*0170*/ STL.64 [R1+0x40], R4 (*"SpillRefill"*);
+ /*0180*/ DMUL R10, R2, 1.5 ;
+.L_x_6:
+ /*0190*/ STL.64 [R1+0x38], R6 (*"SpillRefill"*);
+ /*01a0*/ DMUL R12, R2, c[0x2][0x60] ;
+ /*01b0*/ DMUL R8, R2, c[0x2][0x18] ;
+ /*01c0*/ DMUL R4, R2, 0.5 ;
+.L_x_7:
+ /*01d0*/ STL.64 [R1+0x30], R8 (*"SpillRefill"*);
+ /*01e0*/ DMUL R6, R2, c[0x2][0x20] ;
+.L_x_8:
+ /*01f0*/ STL.64 [R1+0x28], R4 (*"SpillRefill"*);
+ /*0200*/ DMUL R14, R2, c[0x2][0x68] ;
+.L_x_9:
+ /*0210*/ STL.64 [R1+0x20], R6 (*"SpillRefill"*);
+ /*0220*/ DMUL R16, R2, c[0x2][0x70] ;
+ /*0230*/ DMUL R8, R2, c[0x2][0x28] ;
+ /*0240*/ DMUL R4, R2, c[0x2][0x30] ;
+.L_x_10:
+ /*0250*/ STL.64 [R1+0x18], R8 (*"SpillRefill"*);
+ /*0260*/ DMUL R6, R2, c[0x2][0x38] ;
+.L_x_11:
+ /*0270*/ STL.64 [R1+0x10], R4 (*"SpillRefill"*);
+ /*0280*/ DMUL R18, R2, c[0x2][0x78] ;
+.L_x_12:
+ /*0290*/ STL.64 [R1+0x8], R6 (*"SpillRefill"*);
+ /*02a0*/ DADD R20, R2, R2 ;
+ /*02b0*/ DMUL R8, R2, c[0x2][0x40] ;
+ /*02c0*/ DMUL R4, R2, c[0x2][0x48] ;
+.L_x_13:
+ /*02d0*/ STL.64 [R1], R8 (*"SpillRefill"*);
+ /*02e0*/ DMUL R6, R2, c[0x2][0x50] ;
+ /*02f0*/ DMUL R22, R2, c[0x2][0x80] ;
+ /*0300*/ DMUL R24, R2, c[0x2][0x88] ;
+ /*0310*/ DMUL R8, R2, c[0x2][0x58] ;
+ /*0320*/ DMUL R26, R2, c[0x2][0x90] ;
+ /*0330*/ DMUL R28, R2, c[0x2][0x98] ;
+	//## File "/example/kernels_cuda.jl", line 9
+ /*0340*/ @!P0 BRA `(.L_x_0) ;
+ /*0350*/ ULDC UR4, c[0x0][0x1b0] ;
+ /*0360*/ UISETP.LT.AND UP0, UPT, URZ, UR4, UPT ;
+ /*0370*/ USEL UR4, URZ, UR4, !UP0 ;
+.L_x_1:
+	//## File "./floatfuncs.jl", line 374 inlined at "/example/kernels_cuda.jl", line 11
+	//## File "/example/kernels_cuda.jl", line 11
+ /*0380*/ STL.64 [R1+0xb0], R10 (*"SpillRefill"*);
+.L_x_15:
+ /*0390*/ LDL.LU.64 R10, [R1+0x48] (*"SpillRefill"*);
+.L_x_16:
+ /*03a0*/ STL.64 [R1+0xa8], R12 (*"SpillRefill"*);
+.L_x_17:
+ /*03b0*/ LDL.LU.64 R12, [R1+0x40] (*"SpillRefill"*);
+.L_x_18:
+ /*03c0*/ STL.64 [R1+0xa0], R14 (*"SpillRefill"*);
+.L_x_19:
+ /*03d0*/ LDL.LU.64 R14, [R1+0x38] (*"SpillRefill"*);
+.L_x_20:
+ /*03e0*/ STL.64 [R1+0x98], R16 (*"SpillRefill"*);
+.L_x_21:
+ /*03f0*/ LDL.LU.64 R16, [R1+0x30] (*"SpillRefill"*);
+.L_x_22:
+ /*0400*/ STL.64 [R1+0x90], R18 (*"SpillRefill"*);
+.L_x_23:
+ /*0410*/ LDL.LU.64 R18, [R1+0x28] (*"SpillRefill"*);
+.L_x_24:
+ /*0420*/ STL.64 [R1+0x88], R20 (*"SpillRefill"*);
+.L_x_25:
+ /*0430*/ LDL.LU.64 R20, [R1+0x20] (*"SpillRefill"*);
+.L_x_26:
+ /*0440*/ STL.64 [R1+0x80], R22 (*"SpillRefill"*);
+.L_x_27:
+ /*0450*/ LDL.LU.64 R22, [R1+0x18] (*"SpillRefill"*);
+.L_x_28:
+ /*0460*/ STL.64 [R1+0x78], R24 (*"SpillRefill"*);
+.L_x_29:
+ /*0470*/ LDL.LU.64 R24, [R1+0x10] (*"SpillRefill"*);
+.L_x_30:
+ /*0480*/ STL.64 [R1+0x70], R26 (*"SpillRefill"*);
+.L_x_31:
+ /*0490*/ LDL.LU.64 R26, [R1+0x8] (*"SpillRefill"*);
+.L_x_32:
+ /*04a0*/ STL.64 [R1+0x68], R28 (*"SpillRefill"*);
+.L_x_33:
+ /*04b0*/ LDL.LU.64 R28, [R1] (*"SpillRefill"*);
+.L_x_34:
+ /*04c0*/ STL.64 [R1+0x50], R10 (*"SpillRefill"*);
+ /*04d0*/ DFMA R10, R12, R10, 0.5 ;
+.L_x_35:
+ /*04e0*/ STL.64 [R1+0x48], R10 (*"SpillRefill"*);
+ /*04f0*/ DFMA R12, R14, R12, 0.5 ;
+.L_x_36:
+ /*0500*/ LDL.LU.64 R10, [R1+0xb0] (*"SpillRefill"*);
+.L_x_37:
+ /*0510*/ STL.64 [R1+0x40], R12 (*"SpillRefill"*);
+ /*0520*/ DFMA R14, R16, R14, 0.5 ;
+.L_x_38:
+ /*0530*/ LDL.LU.64 R12, [R1+0xa8] (*"SpillRefill"*);
+.L_x_39:
+ /*0540*/ STL.64 [R1+0x38], R14 (*"SpillRefill"*);
+ /*0550*/ DFMA R16, R18, R16, 0.5 ;
+.L_x_40:
+ /*0560*/ LDL.LU.64 R14, [R1+0xa0] (*"SpillRefill"*);
+.L_x_41:
+ /*0570*/ STL.64 [R1+0x30], R16 (*"SpillRefill"*);
+ /*0580*/ DFMA R18, R20, R18, 0.5 ;
+.L_x_42:
+ /*0590*/ LDL.LU.64 R16, [R1+0x98] (*"SpillRefill"*);
+.L_x_43:
+ /*05a0*/ STL.64 [R1+0x28], R18 (*"SpillRefill"*);
+ /*05b0*/ DFMA R20, R22, R20, 0.5 ;
+.L_x_44:
+ /*05c0*/ LDL.LU.64 R18, [R1+0x90] (*"SpillRefill"*);
+.L_x_45:
+ /*05d0*/ STL.64 [R1+0x20], R20 (*"SpillRefill"*);
+ /*05e0*/ DFMA R22, R24, R22, 0.5 ;
+.L_x_46:
+ /*05f0*/ LDL.LU.64 R20, [R1+0x88] (*"SpillRefill"*);
+.L_x_47:
+ /*0600*/ STL.64 [R1+0x18], R22 (*"SpillRefill"*);
+ /*0610*/ DFMA R24, R26, R24, 0.5 ;
+.L_x_48:
+ /*0620*/ LDL.LU.64 R22, [R1+0x80] (*"SpillRefill"*);
+ /*0630*/ DFMA R26, R26, R2, 0.5 ;
+.L_x_49:
+ /*0640*/ STL.64 [R1+0x10], R24 (*"SpillRefill"*);
+ /*0650*/ DFMA R2, R28, R2, 0.5 ;
+.L_x_50:
+ /*0660*/ LDL.LU.64 R24, [R1+0x78] (*"SpillRefill"*);
+ /*0670*/ DFMA R28, R4, R28, 0.5 ;
+.L_x_51:
+ /*0680*/ STL.64 [R1+0x8], R26 (*"SpillRefill"*);
+.L_x_52:
+ /*0690*/ LDL.LU.64 R26, [R1+0x70] (*"SpillRefill"*);
+.L_x_53:
+ /*06a0*/ STL.64 [R1+0x60], R2 (*"SpillRefill"*);
+.L_x_54:
+ /*06b0*/ LDL.LU.64 R2, [R1+0x50] (*"SpillRefill"*);
+.L_x_55:
+ /*06c0*/ STL.64 [R1], R28 (*"SpillRefill"*);
+.L_x_56:
+ /*06d0*/ LDL.LU.64 R28, [R1+0x68] (*"SpillRefill"*);
+ /*06e0*/ DFMA R4, R6, R4, 0.5 ;
+	//## File "./promotion.jl", line 641 inlined at "./range.jl", line 928
+	//## File "./range.jl", line 928 inlined at "/example/kernels_cuda.jl", line 13
+	//## File "/example/kernels_cuda.jl", line 13
+ /*06f0*/ UIADD3 UR4, UR4, -0x1, URZ ;
+	//## File "./floatfuncs.jl", line 374 inlined at "/example/kernels_cuda.jl", line 11
+	//## File "/example/kernels_cuda.jl", line 11
+ /*0700*/ DFMA R6, R8, R6, 0.5 ;
+ /*0710*/ DFMA R8, R10, R8, 0.5 ;
+ /*0720*/ DFMA R10, R12, R10, 0.5 ;
+ /*0730*/ DFMA R12, R14, R12, 0.5 ;
+ /*0740*/ DFMA R14, R16, R14, 0.5 ;
+ /*0750*/ DFMA R16, R18, R16, 0.5 ;
+ /*0760*/ DFMA R18, R20, R18, 0.5 ;
+ /*0770*/ DFMA R20, R22, R20, 0.5 ;
+ /*0780*/ DFMA R22, R24, R22, 0.5 ;
+ /*0790*/ DFMA R24, R26, R24, 0.5 ;
+ /*07a0*/ DFMA R26, R28, R26, 0.5 ;
+ /*07b0*/ DFMA R28, R28, R2, 0.5 ;
+.L_x_57:
+ /*07c0*/ LDL.LU.64 R2, [R1+0x60] (*"SpillRefill"*);
+	//## File "./promotion.jl", line 641 inlined at "./range.jl", line 928
+	//## File "./range.jl", line 928 inlined at "/example/kernels_cuda.jl", line 13
+	//## File "/example/kernels_cuda.jl", line 13
+ /*07d0*/ ISETP.NE.U32.AND P0, PT, RZ, UR4, PT ;
+	//## File "/example/kernels_cuda.jl", line 13
+ /*07e0*/ @P0 BRA `(.L_x_1) ;
+.L_x_0:
+	//## File "./float.jl", line 492 inlined at "/example/kernels_cuda.jl", line 15
+	//## File "/example/kernels_cuda.jl", line 15
+ /*07f0*/ STL.64 [R1+0xa8], R10 (*"SpillRefill"*);
+.L_x_59:
+ /*0800*/ LDL.LU.64 R10, [R1+0x40] (*"SpillRefill"*);
+.L_x_60:
+ /*0810*/ STL.64 [R1+0xa0], R12 (*"SpillRefill"*);
+.L_x_61:
+ /*0820*/ LDL.LU.64 R12, [R1+0x38] (*"SpillRefill"*);
+.L_x_62:
+ /*0830*/ STL.64 [R1+0x98], R14 (*"SpillRefill"*);
+.L_x_63:
+ /*0840*/ LDL.LU.64 R14, [R1+0x30] (*"SpillRefill"*);
+.L_x_64:
+ /*0850*/ STL.64 [R1+0x90], R16 (*"SpillRefill"*);
+.L_x_65:
+ /*0860*/ LDL.LU.64 R16, [R1+0x28] (*"SpillRefill"*);
+.L_x_66:
+ /*0870*/ STL.64 [R1+0x88], R18 (*"SpillRefill"*);
+.L_x_67:
+ /*0880*/ LDL.LU.64 R18, [R1+0x20] (*"SpillRefill"*);
+.L_x_68:
+ /*0890*/ STL.64 [R1+0x80], R20 (*"SpillRefill"*);
+.L_x_69:
+ /*08a0*/ LDL.LU.64 R20, [R1+0x18] (*"SpillRefill"*);
+.L_x_70:
+ /*08b0*/ STL.64 [R1+0x78], R22 (*"SpillRefill"*);
+.L_x_71:
+ /*08c0*/ LDL.LU.64 R22, [R1+0x10] (*"SpillRefill"*);
+.L_x_72:
+ /*08d0*/ STL.64 [R1+0x70], R24 (*"SpillRefill"*);
+.L_x_73:
+ /*08e0*/ LDL.LU.64 R24, [R1+0x8] (*"SpillRefill"*);
+.L_x_74:
+ /*08f0*/ STL.64 [R1+0x68], R26 (*"SpillRefill"*);
+.L_x_75:
+ /*0900*/ LDL.LU.64 R26, [R1+0x48] (*"SpillRefill"*);
+.L_x_76:
+ /*0910*/ STL.64 [R1+0x60], R28 (*"SpillRefill"*);
+.L_x_77:
+ /*0920*/ LDL.LU.64 R28, [R1] (*"SpillRefill"*);
+ /*0930*/ DADD R26, RZ, R26 ;
+ /*0940*/ DADD R26, R26, R10 ;
+.L_x_78:
+ /*0950*/ LDL.LU.64 R10, [R1+0xa8] (*"SpillRefill"*);
+ /*0960*/ DADD R26, R26, R12 ;
+.L_x_79:
+ /*0970*/ LDL.LU.64 R12, [R1+0xa0] (*"SpillRefill"*);
+ /*0980*/ DADD R26, R26, R14 ;
+.L_x_80:
+ /*0990*/ LDL.LU.64 R14, [R1+0x98] (*"SpillRefill"*);
+ /*09a0*/ DADD R26, R26, R16 ;
+.L_x_81:
+ /*09b0*/ LDL.LU.64 R16, [R1+0x90] (*"SpillRefill"*);
+ /*09c0*/ DADD R26, R26, R18 ;
+.L_x_82:
+ /*09d0*/ LDL.LU.64 R18, [R1+0x88] (*"SpillRefill"*);
+ /*09e0*/ DADD R26, R26, R20 ;
+.L_x_83:
+ /*09f0*/ LDL.LU.64 R20, [R1+0x80] (*"SpillRefill"*);
+ /*0a00*/ DADD R26, R26, R22 ;
+.L_x_84:
+ /*0a10*/ LDL.LU.64 R22, [R1+0x78] (*"SpillRefill"*);
+ /*0a20*/ DADD R26, R26, R24 ;
+.L_x_85:
+ /*0a30*/ LDL.LU.64 R24, [R1+0x70] (*"SpillRefill"*);
+ /*0a40*/ DADD R2, R26, R2 ;
+.L_x_86:
+ /*0a50*/ LDL.LU.64 R26, [R1+0x68] (*"SpillRefill"*);
+ /*0a60*/ DADD R2, R2, R28 ;
+.L_x_87:
+ /*0a70*/ LDL.LU.64 R28, [R1+0x60] (*"SpillRefill"*);
+ /*0a80*/ DADD R2, R2, R4 ;
+.L_x_88:
+ /*0a90*/ LDL.LU R5, [R1+0x58] (*"SpillRefill"*);
+ /*0aa0*/ ULDC.64 UR4, c[0x0][0x118] ;
+ /*0ab0*/ DADD R2, R2, R6 ;
+ /*0ac0*/ DADD R2, R2, R8 ;
+ /*0ad0*/ DADD R2, R2, R10 ;
+ /*0ae0*/ DADD R2, R2, R12 ;
+ /*0af0*/ DADD R2, R2, R14 ;
+ /*0b00*/ DADD R2, R2, R16 ;
+ /*0b10*/ DADD R2, R2, R18 ;
+ /*0b20*/ DADD R2, R2, R20 ;
+ /*0b30*/ DADD R2, R2, R22 ;
+ /*0b40*/ DADD R2, R2, R24 ;
+ /*0b50*/ DADD R2, R2, R26 ;
+ /*0b60*/ DADD R2, R2, R28 ;
+	//## File "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 37 inlined at "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 33
+	//## File "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 33 inlined at "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 31
+	//## File "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 31 inlined at "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 61
+	//## File "/depot/packages/LLVM/JAJT6/src/interop/pointer.jl", line 61 inlined at "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 163
+	//## File "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 163 inlined at "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 156
+	//## File "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 156 inlined at "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 204
+	//## File "/depot/packages/CUDACore/gfTex/src/device/array.jl", line 204 inlined at "/example/kernels_cuda.jl", line 16
+	//## File "/example/kernels_cuda.jl", line 16
+ /*0b70*/ IADD3 R4, P0, R5, c[0x0][0x170], RZ ;
+ /*0b80*/ IADD3.X R5, R0, c[0x0][0x174], RZ, P0, !PT ;
+ /*0b90*/ STG.E.64 [R4.64+-0x8], R2 ;
+.L_x_90:
+	//## File "/example/kernels_cuda.jl", line 18
+ /*0ba0*/ EXIT ;
+.L_x_2:
+ /*0bb0*/ BRA `(.L_x_2);
+ /*0bc0*/ NOP;
+ /*0bd0*/ NOP;
+ /*0be0*/ NOP;
+ /*0bf0*/ NOP;
+ /*0c00*/ NOP;
+ /*0c10*/ NOP;
+ /*0c20*/ NOP;
+ /*0c30*/ NOP;
+ /*0c40*/ NOP;
+ /*0c50*/ NOP;
+ /*0c60*/ NOP;
+ /*0c70*/ NOP;
+.L_x_91:

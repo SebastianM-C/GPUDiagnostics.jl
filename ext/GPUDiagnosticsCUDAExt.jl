@@ -386,7 +386,9 @@ function GD.backend_kernel_machine_code(::CUDABackend, ck::GD.CompiledKernel{<:R
     cubin = tempname(; cleanup = false) * ".cubin"
     write(cubin, compiled.image)
     text = try
-        read(`$(_CC.CUDA_Compiler.nvdisasm()) --print-code $cubin`, String)
+        # with the inlining chain of each instruction's source line (the cubin carries line
+        # tables at the default debug level: CUDACore passes ptxas `--generate-line-info`)
+        read(`$(_CC.CUDA_Compiler.nvdisasm()) --print-code --print-line-info-inline $cubin`, String)
     finally
         rm(cubin; force = true)
     end
@@ -397,11 +399,11 @@ end
 # Typed IR count: the optimized module of the same job, walked with CUDACore's LLVM.jl.
 function GD.backend_kernel_ir_counts(::CUDABackend, ck::GD.CompiledKernel{<:RecordedKernel}, target)
     job, isa = _mix_job(ck, target)
-    functions = _GPUC.JuliaContext() do ctx
+    walked = _GPUC.JuliaContext() do ctx
         ir, _ = _GPUC.compile(:llvm, job)
-        GD._ir_counts(LLVM, ir)
+        (GD._ir_counts(LLVM, ir), GD._ir_allocas(LLVM, ir))
     end
-    return (; functions, isa)
+    return (; functions = first(walked), allocas = last(walked), isa)
 end
 
 

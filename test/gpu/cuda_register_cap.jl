@@ -29,6 +29,13 @@ end
     @info "register cap" free = free.registers capped = capped.registers spill = capped.isa["spill_store_bytes"]
     @test free.registers > 32 && free.isa["spill_store_bytes"] == 0
     @test capped.registers <= 32 && capped.isa["spill_store_bytes"] > 0
+    # the listing tags the spills: every local access of the capped binary is one, none in the free one
+    mixes = map((launch_free, launch_capped)) do launch
+        kernel_instruction_mix(backend, only(compiled_kernels(launch, backend; pattern = r"gpudiag_capped_kernel")); ir = false)
+    end
+    @test mixes[1].memory.local_store == 0
+    @test mixes[2].memory.spill_store > 0 && mixes[2].memory.spill_store == mixes[2].memory.local_store
+    @test mixes[2].hot_loop.memory.spill_load > 0
     for r in (free, capped)
         @test r.isa["ptxas_registers"] == r.registers && r.isa["ptxas_matches_attributes"] === true
     end
