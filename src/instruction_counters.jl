@@ -143,6 +143,7 @@ function _read_source_page(path::AbstractString)
             length(f) >= 2 && f[2] == "Source" || throw(ArgumentError("$(at(n)): expected the columns Address, Source, …; " *
                 "export the SASS view (`--page source --print-source sass`)"))
             length(f) > 2 || throw(ArgumentError("$(at(n)): the block has no metric column: the collection asked for no per-instruction metric"))
+            all(!isempty ∘ strip, f) || throw(ArgumentError("$(at(n)): a column without a name"))
             allunique(f) || throw(ArgumentError("$(at(n)): a column appears twice in the header"))
             header = f
             push!(blocks, _SourceBlock(kernel, f[3:end], UInt64[], String[], Vector{String}[]))
@@ -157,6 +158,7 @@ function _read_source_page(path::AbstractString)
                 "within a kernel block, got $(f[1]) after 0x$(string(b.addresses[end]; base = 16))"))
             isempty(b.addresses) || a - b.addresses[1] <= typemax(Int32) || throw(ArgumentError("$(at(n)): $(f[1]) is more than 2 GiB " *
                 "from the block's first instruction: not one kernel's code"))
+            isempty(strip(f[2])) && throw(ArgumentError("$(at(n)): an instruction row without its text"))
             push!(b.addresses, a)
             push!(b.instructions, String(strip(f[2])))
             push!(b.rows, f[3:end])
@@ -224,8 +226,9 @@ after it has decided, launch by launch, what each instruction did. `combine = tr
 here instead: the launches with the same name, the same instruction text at every offset and
 no instruction with two different descriptive values become one entry with every numeric
 metric added up. That is a convenience for reading raw counts (executed instructions, sectors,
-samples); it is wrong for ratios (`derived__*`), a cell is the sum of the launches that printed
-a value, and a join of a combined entry cannot tell in which launch a predicate was false.
+samples) of launches loaded at one address; it is wrong for ratios (`derived__*`), a cell is the
+sum of the launches that printed a value, and [`memory_traffic`](@ref) refuses a combined entry,
+which cannot tell in which launch a predicate was false.
 """
 function hw_counter_instructions(path::AbstractString; combine::Bool = false)
     blocks = _read_source_page(path)

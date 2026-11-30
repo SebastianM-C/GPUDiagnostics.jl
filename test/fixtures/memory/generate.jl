@@ -8,6 +8,11 @@
 # `/example`, the depot's `packages/` becomes `/depot/packages`, the home directory `/home/user`.
 # Runs of spaces (nvdisasm pads its annotations with thousands) shrink to one, and the AMD
 # listings lose their DWARF sections (`.section .debug_*`), which the parser does not read.
+#
+# `call_gfx950.s` is not regenerated here. It is the listing AMDGPU.jl 2.12.0 (Julia 1.13.4) produced
+# on an MI350X for a KernelAbstractions kernel that builds a 16-element `Float64` tuple and passes
+# it to a `@noinline` function, which reads one element at a run-time index (line 31 of the file
+# the listing calls `/example/amd_probe.jl`); rewritten and stripped the same way.
 using CUDA, AMDGPU
 const CC = CUDA.CUDACore
 const GPUC = CC.GPUCompiler

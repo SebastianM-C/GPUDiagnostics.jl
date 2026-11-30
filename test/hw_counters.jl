@@ -809,8 +809,11 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             # a predicated instruction that no thread executed accessed nothing: the hardware counters leave it out too
             st = t.accesses[2]
             @test (st.executed, st.accessed, st.thread_executed, st.bytes) == (20, 0, 0, 0) && t.memory.local_store == 0
-            @test (t.memory.global_load, t.memory.local_load, t.memory.local_generic_load, t.memory.global_atomic, t.memory.local_atomic) == (40, 10, 10, 5, 2)
-            @test t.executed == 97 && t.samples == 20 && t.unclassified == 0
+            @test (t.memory.global_load, t.memory.local_load, t.memory.local_generic_load, t.memory.global_atomic) == (40, 10, 10, 5)
+            # PTX has no atomic on a local address: one the profiler labels so has no class and is counted as unclassified
+            @test t.executed == 97 && t.samples == 20 && t.unclassified == 2 && !(:local_atomic in TRAFFIC_CLASSES)
+            # between a full warp and no thread: no more accesses than threads that took the predicate
+            @test memory_traffic(mix, read_("bound.csv", ["k(int)" => launch("Local", 0, 40; store = (100, 32))])).memory.local_store == 32
             # bytes: predicated-on threads × the profiler's width (16 bytes on the `LD.E`, not the opcode's 4), atomics included
             @test [a.bytes for a in t.accesses] == [640 * 4, 0, 320 * 16, 160 * 8, 20 * 8, 64 * 4]
             rows = memory_sites(t; spaces = (:local, :global))
@@ -818,7 +821,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             r10, r11, r12, r13 = rows
             # the site of the predicated store and the generic load: only the load counts
             @test (r11.executed, r11.loads, r11.stores, r11.instructions, r11.samples, r11.local_sectors) == (10, 10, 0, 2, 1, 40)
-            @test (r13.executed, r13.atomics, r13.stores, r13.local_sectors) == (2, 2, 0, 16)                     # as in `t.memory.local_atomic`
+            @test (r13.executed, r13.atomics, r13.stores, r13.local_sectors) == (2, 2, 0, 16)
             # the excess is summed over the instructions that have both counts, not as a difference of two sums
             @test (r12.sectors, r12.sectors_ideal, r12.excess) == (30, 20, 0) && r10.excess == 20
             # every named order is its own permutation here
@@ -833,6 +836,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             tp = memory_traffic(mix, two)
             @test length(two) == 2 && tp.launches == 2 && tp.memory.local_store == 1
             @test (tp.accesses[2].executed, tp.accesses[2].accessed, tp.accesses[2].thread_executed) == (101, 1, 32)
+            @test tp.accesses[2].samples == 2                    # a sample needs no access: both launches' samples
             @test only(filter(r -> r.line == 11, memory_sites(tp))).stores == 1
             @test tp.memory.global_load == 2 * t.memory.global_load && tp.accesses[1].sectors == 200 && tp.samples == 2 * t.samples
             # A generic load that went to local memory in one launch and to global memory in another is two
@@ -847,6 +851,13 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             blank = [r[1] == addr(0x20) ? (r[1:8]..., "", r[10:end]...) : r for r in launch("Local", 0, 40)]
             tb = memory_traffic(mix, read_("blank.csv", ["k(int)" => blank, "k(int)" => launch("Global", 80, 0)]))
             @test isequal([(a.space, a.sectors, a.local_sectors) for a in tb.accesses if a.access.offset == 0x20], [(:local, missing, 40), (:global, 80, missing)])
+            # A launch that reached the generic load with no thread taking part (no label, no sectors, or none printed)
+            # is not a second address space and does not make the other launch's sectors unknown.
+            for cell in (0, "n/a")
+                idle = [r[1] == addr(0x20) ? (r[1:5]..., 0, 0, cell, "", r[10], 0) : r for r in launch("Local", 0, 40)]
+                ti = memory_traffic(mix, read_("idle.csv", ["k(int)" => idle, "k(int)" => launch("Local", 0, 40)]))
+                @test [(a.space, a.executed, a.accessed, a.local_sectors) for a in ti.accesses if a.access.offset == 0x20] == [(:local, 20, 10, 40)]
+            end
             # a sum is not reported when a launch that ran the instruction lacks the value
             noideal = [r[1] == addr(0x00) ? (r[1:6]..., "n/a", r[8:end]...) : r for r in launch("Local", 0, 40)]
             tn = memory_traffic(mix, read_("noideal.csv", ["k(int)" => noideal, "k(int)" => launch("Local", 0, 40)]))
@@ -856,7 +867,10 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             # `combine = true` sums in the reader: launches that agree become one entry, the others stay apart
             @test length(read_("mixed.csv", ["k(int)" => launch("Local", 0, 40), "k(int)" => launch("Global", 80, 0)]; combine = true)) == 2
             same = read_("same.csv", ["k(int)" => launch("Local", 0, 40), "k(int)" => launch("Local", 0, 24)]; combine = true)
-            @test only(same).launches == 2 && memory_traffic(mix, same).accesses[3].local_sectors == 64
+            @test only(same).launches == 2 && only(same)["memory_l2_theoretical_sectors_local"][3] == 64
+            @test_throws "the sum of 2 launches" memory_traffic(mix, same)          # ... and such an entry is not joined
+            @test_throws "the sum of 2 launches" memory_traffic(mix, only(same))
+            @test memory_traffic(mix, read_("same.csv", ["k(int)" => launch("Local", 0, 40), "k(int)" => launch("Local", 0, 24)])).accesses[3].local_sectors == 64
             other = [r[2] == code[1][2] ? (r[1], "LDG.E R4, [R7]", r[3:end]...) : r for r in launch("Local", 0, 40)]
             @test length(read_("other.csv", ["k(int)" => launch("Local", 0, 40), "k(int)" => other]; combine = true)) == 2
             branch(to) = [(0x00, "BRA 0x7000000000" * to), (0x10, "EXIT")]
@@ -869,6 +883,13 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             t2 = memory_traffic(mix, hw_counter_instructions(page("nolabel.csv", ["k(int)" => strip_(launch("Local", 0, 40))]; cols = nolabel)))
             @test t2.accesses[3].space === :local && t2.accesses[3].local_sectors == 40 && t2.memory.local_generic_load == 10
 
+            # without the profiler's width the opcode's is used; without any label nothing says what the classes leave out
+            nowidth = Tuple(c for c in cols if c != "memory_access_size_type")
+            t3 = memory_traffic(mix, hw_counter_instructions(page("nowidth.csv", ["k(int)" => [(r[1:3]..., r[5:end]...) for r in launch("Local", 0, 40)]]; cols = nowidth)))
+            @test [a.bytes for a in t3.accesses] == [640 * 4, 0, 320 * 4, 160 * 8, 20 * 8, 64 * 4] && t3.unclassified == 2
+            counts_only = hw_counter_instructions(page("counts.csv", ["k(int)" => [(r[1], r[2], r[3], r[11]) for r in launch("Local", 0, 40)]]; cols = ("inst_executed", "thread_inst_executed_true")))
+            @test ismissing(memory_traffic(mix, counts_only).unclassified) && memory_traffic(mix, counts_only).memory.generic_load == 10
+
             # an executed count is needed on every instruction: a partial sum is not a total
             blank_(rows, k) = [i in k ? (r[1], r[2], "n/a", r[4:end]...) : r for (i, r) in enumerate(rows)]
             @test_throws "no executed counts" memory_traffic(mix, read_("none.csv", ["k(int)" => blank_(launch("Local", 0, 40), 1:7)]))
@@ -878,6 +899,9 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             # samples that were asked for and have no value are missing, not zero
             nosamples = [(r[1:9]..., "n/a", r[11:end]...) for r in launch("Local", 0, 40)]
             @test ismissing(memory_traffic(mix, read_("nosamples.csv", ["k(int)" => nosamples])).samples)
+            onehole = [i == 4 ? (r[1:9]..., "n/a", r[11:end]...) : r for (i, r) in enumerate(launch("Local", 0, 40))]
+            th = memory_traffic(mix, read_("onehole.csv", ["k(int)" => onehole]))
+            @test ismissing(th.samples) && ismissing(th.accesses[4].samples) && th.accesses[1].samples == 3
 
             # Two specializations with the same shape under two names. When they differ in a constant, the one whose
             # every operand matches the listing is taken; when their code is identical, only a name can choose.
@@ -888,6 +912,14 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
                 ts = memory_traffic(instruction_mix(sass_listing(spec(k)), :nvidia), specs)
                 @test (ts.kernel, ts.launches, ts.executed) == ("k(Val<$k>)", k - 2, (k - 2) * (60 + k))
             end
+            # ... also under one name (a kernel compiled twice with another constant): the launches of the listing's code
+            renamed = hw_counter_instructions(page("renamed.csv", ["k(int)" => srows(3), "k(int)" => srows(4), "k(int)" => srows(4)]))
+            @test memory_traffic(instruction_mix(sass_listing(spec(4)), :nvidia), renamed).launches == 2
+            @test memory_traffic(instruction_mix(sass_listing(spec(3)), :nvidia), renamed; kernel = "k(").executed == 63
+            # the error shows each name where it leaves the one it shares most with
+            long = "k(" * "CompilerMetadata<DynamicSize, DynamicCheck, void>, "^3
+            @test GPUDiagnostics._where_names_differ(["other(int)", long * "Val<3>)", long * "Val<4>)"]) ==
+                ["`other(int)`", "`…ynamicCheck, void>, Val<3>)`", "`…ynamicCheck, void>, Val<4>)`"]
             same_code = hw_counter_instructions(page("samecode.csv", ["k(Val<3>, NamedTuple<a>)" => srows(3), "k(Val<3>, NamedTuple<b>)" => srows(3)]))
             m3 = instruction_mix(sass_listing(spec(3)), :nvidia)
             @test_throws "does not tell them apart: `k(Val<3>, NamedTuple<a>)`, `k(Val<3>, NamedTuple<b>)`. Select one with `kernel`" memory_traffic(m3, same_code)
@@ -923,6 +955,8 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             @test_throws "no column header" hw_counter_instructions(noisy)
             @test_throws "without a name" hw_counter_instructions(page("noname.csv", [" " => ok[1][2]]))
             @test_throws "appears twice" hw_counter_instructions(page("twice.csv", ok; cols = ("inst_executed", "inst_executed", "memory_type")))
+            @test_throws "a column without a name" hw_counter_instructions(page("noname2.csv", ok; cols = ("inst_executed", "", "memory_type")))
+            @test_throws "without its text" hw_counter_instructions(page("notext.csv", ["k(int)" => [(addr(0), " ", 20, "Global", 640)]]))
             @test_throws "no metric column" hw_counter_instructions(page("bare.csv", ["k(int)" => [(addr(0), "NOP")]]; cols = ()))
         end
     end

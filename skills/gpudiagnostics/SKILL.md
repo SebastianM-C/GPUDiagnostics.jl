@@ -55,14 +55,14 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
   `exception_helper_spill_*_bytes` cover the functions that were not inlined, and the three add up to
   the mix's tagged bytes for the same compilation. Zero `spill_*` with non-zero ptxas spill bytes
   suggests the listing has no tags (the two come from separate compilations). When an alloca `escapes` to a device
-  function, that function reads it through `generic_*` accesses, which the `local_*` counts leave
-  out (`spaces = (:local, :generic)` lists them, without saying which go to that array);
+  function, that function reads it through `generic_*` accesses on NVIDIA (a `scratch_load` on gfx950), which the
+  `local_*` counts leave out (`spaces = (:local, :generic)` lists them, without saying which go to that array);
   `functions = !is_exception_helper` drops the exception path's code. A static share is not an executed share.
 - **The measured join checks the code, not the name.** `memory_traffic(mix, ics)` refuses a profile whose
   instructions differ from the listing (predicate and opcode at every offset, operands on memory
   instructions: another specialization, target or package version) and says why; pass the whole collection
   (one entry per launch, the default of `hw_counter_instructions`) and it joins each launch of the matching
-  kernel and sums them; do not join `combine = true` entries. Counts are per warp (`executed`) or per
+  kernel and sums them (`combine = true` entries are refused). Counts are per warp (`executed`) or per
   predicated-on thread (`thread_executed`, `bytes`); an instruction whose predicate no thread took in a
   launch is in no class there (`accessed`). Sectors are what the accesses address, not what reached L2 or
   DRAM: they rank demand, `:l2` (hit rate) and `:limiter` (throughputs) say whether it limits. A sample is

@@ -50,8 +50,10 @@ So `local_load - spill_load` is the part the allocator did not tag: private arra
 call-ABI stack in ordinary kernels (see [Limits](@ref) for when it is more). On NVIDIA the tags
 can be held against `ptxas --verbose`: the hardware suite asserts that the tagged bytes of the
 listing equal the spill bytes ptxas prints for the entry function plus its callees, on a kernel
-that spills under a register cap and on one whose spills are in a callee. The AMD tags have no
-such cross-check.
+that spills under a register cap and on one whose spills are in a callee. On AMD the kernel's
+own metadata gives the cross-check: `vgpr_spill_count` counts the spilled 32-bit registers, so
+the tagged spill-store bytes are four times that count (1,288 B and 322 in the gfx942 fixture;
+2,752 B and 688 for a kernel with 300 live `Float64` compiled on an MI350X).
 
 The line tables come with the default debug level (CUDA.jl passes ptxas `--generate-line-info`,
 the AMDGPU printer annotates every `.loc`); at `julia -g0` the listing has none and `line_info`
@@ -120,7 +122,14 @@ by hand that no fixture covers; an LDS promotion shows up as `shared_mem_bytes` 
   name the space, and an access through that address goes to local memory. The static `local_*`
   counts leave these out. An [`IRAlloca`](@ref) whose `escapes` names a device function is the
   sign; `memory_sites(m; spaces = (:local, :generic))` lists the generic accesses next to the
-  local ones, without telling which of them go to that array.
+  local ones, without telling which of them go to that array. This is NVIDIA's case: in the
+  gfx950 listing of the same kind of kernel the callee reads with a `scratch_load`, which is
+  local in the listing itself.
+- **A frame reserves device memory for every thread the card can hold.** The reservation does
+  not depend on the launch size. On an MI350X the first launch of a kernel took
+  `scratch_bytes` × 524,288 B (256 compute units × 32 waves × 64 lanes) beyond what earlier
+  kernels had reserved: 1,354 MiB for 4.1 kB of scratch and 14,338 MiB for 32.8 kB, against
+  1,352 and 14,336 predicted. LLVM refuses a frame above about 128 kB.
 - **Untagged local accesses are not always arrays or call stack.** In a very large function the
   allocator can keep values in stack slots without tagging the accesses. This was seen on a
   generated straight-line function with a 25 kB frame and is not covered by a fixture.
@@ -196,7 +205,7 @@ Every memory instruction becomes a [`MeasuredAccess`](@ref):
 | field | from | meaning |
 |---|---|---|
 | `executed` | `inst_executed` | executions per warp, whatever the predicate |
-| `accessed` | both | the executions that count as accesses: not those of a launch in which no thread took the predicate |
+| `accessed` | both | the executions that count as accesses, per launch `min(executed, thread_executed)`: none where no thread took the predicate |
 | `thread_executed` | `thread_inst_executed_true` | executions by threads whose predicate was true |
 | `space` | `memory_type` | the address space the access had when it ran: a generic access is in the space it went to |
 | `bytes` | `memory_access_size_type` | `thread_executed` × the access width (an atomic: its operand once) |
@@ -256,32 +265,37 @@ contiguous run for a warp, and 16 equally likely offsets spread a warp's 64-bit 
 
 ### Limits of the measured view
 
-- **NVIDIA only.** The counter definitions of rocprofv3 (`counter_defs.yaml` of rocprofiler-sdk
-  in ROCm 7.0 and 7.2) list no scratch or spill counter for gfx942, gfx950 or gfx1100; that was
-  read from the definitions, not checked on hardware.
+- **NVIDIA only.** AMD has no counter for scratch or spills: `rocprofv3 -L` (1.4.1) on an
+  MI350X lists `SQ_INSTS_VMEM_RD` and `_WR`, which count global, flat and scratch accesses
+  together, and the counter definitions of ROCm 7.0 and 7.2 have none for gfx942 or gfx1100
+  either. What rocprofv3 does have is PC sampling (`--pc-sampling-beta-enabled`): samples per
+  instruction with its source line, and in the stochastic mode a stall reason. It worked on
+  that card; this package does not read its output yet.
 - **Counts, not timings.** The collection replays every launch several times (five passes on
   sm_90 with Nsight Compute 2026.1.0 and on sm_80 with 2026.3.1), so the counts agree with each
   other when a launch does the same work in every pass. The duration is the profiler's
   measurement under its own conditions (serialized launches, cache control), not a benchmark.
   A collection of a whole solver step is slow: one step of about 360 launches of a
   particle-in-cell code took 5 minutes to collect on the first configuration and 30 on the
-  second, against a fraction of a second unprofiled. Profile one step in a window.
+  second, against a fraction of a second unprofiled. Profile one step in a window, and raise
+  `timeout_s` of [`hw_counter_command`](@ref) (600 s by default) for it.
   In kernels that scatter with atomics onto a shared grid, the executed instructions summed
   over the per-instruction pass and the kernel-level `smsp__inst_executed` differed by up to 1
   in 100,000, in either direction, while the memory classes and the sectors were equal. The
   spill counter needs Nsight Compute 2025.1 or newer.
 - **Sectors are addressed, not fetched.** A repeated access that the L1 cache serves counts its
-  sectors every time. `sectors_ideal` is the tool's number for the threads that took part, and
-  the excess over it grows with uncoalesced access and with divergence alike.
+  sectors every time. `sectors_ideal` is the tool's number for the threads that took part, so
+  the excess depends on how many did as well as on the layout. The gather above is one where
+  nearly every thread has a sector of its own; a gather with locality addresses fewer.
 - **A sample is where the program counter was.** `samples` counts every state of the warp, and
   the preset collects no stall reason with it. In one run of the stride kernel 1,043 of 1,131
   samples were on the store after the load, not on the load (that capture is not in the
   repository): read samples per function or loop. Sample counts differ from run to run. The
   site table has the samples on memory instructions only; `t.samples` is the kernel's total.
 - **A predicate that is true in some executions only.** A launch has one executed count per
-  instruction. An instruction whose predicate no thread took in a launch is left out of the
-  classes there; one whose predicate was taken in some executions of a launch and by no thread
-  in others counts all of them, which the hardware counters may not. None was seen in the
+  instruction, so `accessed` is a bound: `min(executed, thread_executed)`. It is exact for full
+  warps and for an instruction no thread took; in between (a predicate taken by some warps, or
+  partly filled warps) it can exceed what the hardware counters count. None was seen in the
   captures.
 - **One space and one direction per instruction.** An instruction that copies between two
   address spaces (`LDGSTS`) is its global side; an atomic's `bytes` are its operand once, not
@@ -296,7 +310,9 @@ contiguous run for a warp, and 16 equally likely offsets spread a warp's 64-bit 
   `MemoryAccess.function_name`, and the `functions` filter.
 - **The same-code check is of the code's shape.** Operands are compared on memory instructions
   only (the two tools print branch targets and annotations differently), so two builds that
-  differ in a constant or a branch target pass, with every access at the same place.
+  differ in a constant or a branch target pass, with every access at the same place. When some
+  launches match the listing on every operand, only those are taken; branch targets are never
+  compared.
 - **An instruction outside the classifier's table is counted, not attributed.**
   `t.unclassified` is the executed count of instructions the profiler labels as memory accesses
   and the listing does not classify (0 in every capture here).
@@ -304,7 +320,7 @@ contiguous run for a warp, and 16 equally likely offsets spread a warp's 64-bit 
   spaces in different launches has one `MeasuredAccess` per space. A field is summed over the
   launches in which the instruction ran and is `missing` when one of them lacks it.
   `hw_counter_instructions(...; combine = true)` sums raw counters before any join, which
-  cannot tell those cases apart: it is for reading counts, not for joining.
+  cannot tell those cases apart: it is for reading counts, and the join refuses its entries.
 - **One code section.** A listing that gives a device function a section of its own has no
   loaded offsets there and does not join.
 - **The export is the tool's own.** The reader takes whole kernels, one block per launch; a

@@ -944,6 +944,8 @@ end
         @test sa.hot_loop.memory.spill_load == 35
         @test first(memory_sites(sa)).site == "/example/kernels_amdgpu.jl:11"
         @test any(r -> r.site == "(no line info)", memory_sites(sa))       # spill code at line 0
+        # the kernel's own metadata counts the spilled 32-bit registers: 4 bytes of tagged spill store each
+        @test sa.memory.spill_store_bytes == 4 * _parse_amdgpu_kernel_info(fx("spill_gfx942.s"))["vgpr_spill_count"] == 1288
         pa = instruction_mix(fx("private_gfx942.s"), :amd)
         @test covers(pa) && pa.memory.spill_load == 0 && pa.memory.local_store_bytes == 256   # 64 floats
         @test only(memory_sites(pa; hot_loop = true)).site == "/example/kernels_amdgpu.jl:29"
@@ -951,6 +953,13 @@ end
         pb = instruction_mix(fx("private_gfx90a.s"), :amd)
         @test covers(pb) && pb.memory.local_store == 64 && pb.memory.global_store == 1
         @test all(a -> startswith(a.opcode, "buffer_"), filter(a -> a.space === :local, pb.accesses))
+        # gfx950, the native listing of an MI350X: a device function that was not inlined reads the aggregate it
+        # was handed with a scratch access, local in the listing itself (on NVIDIA that read is a generic `LD`)
+        ca = instruction_mix(fx("call_gfx950.s"), :amd)
+        callee = only(filter(a -> startswith(a.function_name, "julia_p_callee"), ca.accesses))
+        @test (callee.opcode, callee.space, callee.op, callee.spill) == ("scratch_load_dwordx2", :local, :load, false)
+        @test covers(ca) && (ca.memory.local_load, ca.memory.local_store, ca.memory.generic_load, ca.memory.spill_store) == (1, 8, 0, 0)
+        @test any(r -> endswith(r.site, "amd_probe.jl:31"), memory_sites(ca))
         # AMD listings are assembly text: no offsets; the function is the label the code follows
         @test all(a -> ismissing(a.offset), pa.accesses)
         @test only(unique(a.function_name for a in pa.accesses)) == "_Z9k_private14ROCDeviceArrayI7Float32Li1ELi1EES1_S_I5Int32Li1ELi1EES2_"

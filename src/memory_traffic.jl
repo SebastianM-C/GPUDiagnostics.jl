@@ -13,14 +13,14 @@
     TRAFFIC_CLASSES
 
 Keys of `MemoryTraffic.memory`: executed (warp-level) memory instructions by the address space
-the access had when it ran. An instruction counts at every execution of a warp, except in a
-launch where its predicate was never true in any thread: there it accessed nothing, and the
-hardware counters (`smsp__sass_inst_executed_op_local_st` and its siblings) do not count it
-either.
+the access had when it ran, counted as `MeasuredAccess.accessed`: an instruction counts at an
+execution of a warp, but in a launch no more often than threads took its predicate. Where no
+thread took it the instruction accessed nothing, and the hardware counters
+(`smsp__sass_inst_executed_op_local_st` and its siblings) do not count it either.
 
 - `global_load`, `global_store`, `global_atomic`, `shared_load`, `shared_store`, `shared_atomic`;
-- `local_load`, `local_store`, `local_atomic` — every access that went to local memory, and two
-  subsets of the loads and stores: `spill_load` / `spill_store` (the instructions the register
+- `local_load`, `local_store` — every access that went to local memory (PTX has no atomic on a
+  local address), and two subsets: `spill_load` / `spill_store` (the instructions the register
   allocator tagged; the tool's `sass__inst_executed_register_spilling` also counts a tagged
   instruction whose predicate was never true, and spills to shared memory) and
   `local_generic_load` / `local_generic_store` (generic instructions that went to local memory:
@@ -29,8 +29,8 @@ either.
   resolve to a space: instructions that never ran, or every generic access of a collection
   without `memory_type` whose sectors do not settle it.
 """
-const TRAFFIC_CLASSES = (:global_load, :global_store, :global_atomic, :local_load, :local_store, :local_atomic,
-    :spill_load, :spill_store, :local_generic_load, :local_generic_store, :shared_load, :shared_store, :shared_atomic,
+const TRAFFIC_CLASSES = (:global_load, :global_store, :global_atomic, :local_load, :local_store, :spill_load, :spill_store,
+    :local_generic_load, :local_generic_store, :shared_load, :shared_store, :shared_atomic,
     :generic_load, :generic_store, :generic_atomic)
 const TrafficCounts = NamedTuple{TRAFFIC_CLASSES, NTuple{length(TRAFFIC_CLASSES), Int}}
 
@@ -41,14 +41,17 @@ One memory instruction of a kernel with what the profiler measured at it:
 
 - `access` — the static [`MemoryAccess`](@ref) (opcode, static space, spill tag, source stack,
   function, offset);
-- `executed` — warp-level executions, whatever the predicate; `accessed` — the executions that
-  count as memory accesses: those of the launches in which at least one thread took the
-  predicate (all of them without `thread_inst_executed_true`); `thread_executed` — executions
-  by threads whose predicate was true (`missing` when not collected);
+- `executed` — warp-level executions, whatever the predicate; `thread_executed` — executions
+  by threads whose predicate was true (`missing` when not collected); `accessed` — the
+  executions that count as memory accesses, per launch `min(executed, thread_executed)`: every
+  execution of a full warp, none where no thread took the predicate, and in between an upper
+  bound (a warp execution with an access has at least one such thread). All of `executed`
+  without `thread_inst_executed_true`;
 - `space` — the address space the access had when it ran, which resolves a generic access; the
   static space when the instruction never ran or the profiler named none. One space and one
-  direction per instruction: an instruction that copies between two spaces (`LDGSTS`) is its
-  global side, as in the static breakdown;
+  direction per instruction and launch: an instruction that copies between two spaces
+  (`LDGSTS`) is its global side, as in the static breakdown, and one that reached two spaces in
+  one launch is under the profiler's label with the sectors of both;
 - `bytes` — `thread_executed` × the access width (the profiler's `memory_access_size_type`, or
   the width of the opcode); for an atomic, its operand once. `missing` without
   `thread_executed`;
@@ -86,11 +89,14 @@ Result of [`memory_traffic`](@ref): the memory instructions of a kernel with the
 weights. `kernel` (the profiler's name for it), `launches` (profiled launches summed),
 `executed` (warp-level executions of ALL instructions of the kernel: the denominator of a
 share), `samples` (all samples of the kernel, memory instruction or not; `missing` when a
-launch has none collected), `accesses` (a [`MeasuredAccess`](@ref) per memory instruction, in
-listing order), `memory` (executed counts over [`TRAFFIC_CLASSES`](@ref)), `unclassified`
-(executions of instructions the profiler labels as memory accesses and the listing's
-classifier does not know: 0 unless the kernel has an instruction outside the classifier's
-table) and `line_info`. [`memory_sites`](@ref) groups it by source line.
+launch has none collected), `accesses` (the memory instructions as [`MeasuredAccess`](@ref)es
+in listing order: one per instruction, or one per address space for an instruction that went
+to several, so do not zip it with the listing's accesses), `memory` (counts over
+[`TRAFFIC_CLASSES`](@ref)), `unclassified` (executions of instructions the profiler labels as
+memory accesses and the classes have no place for, such as an opcode outside the classifier's
+table: 0 when there is none, `missing` when the collection has neither `memory_type` nor
+`memory_access_type` to tell) and `line_info`. [`memory_sites`](@ref) groups it by source
+line.
 """
 struct MemoryTraffic
     kernel::String
@@ -99,15 +105,15 @@ struct MemoryTraffic
     samples::Union{Missing, Int}
     accesses::Vector{MeasuredAccess}
     memory::TrafficCounts
-    unclassified::Int
+    unclassified::Union{Missing, Int}
     line_info::Bool
 end
 
 Base.show(io::IO, t::MemoryTraffic) = print(io, "MemoryTraffic(", first(split(t.kernel, '(')), ": ", t.executed,
-    " executed, local ", t.memory.local_load + t.memory.local_store + t.memory.local_atomic, " (spills ",
+    " executed, local ", t.memory.local_load + t.memory.local_store, " (spills ",
     t.memory.spill_load + t.memory.spill_store, ", through generic ", t.memory.local_generic_load + t.memory.local_generic_store,
     "), global ", t.memory.global_load + t.memory.global_store + t.memory.global_atomic,
-    t.unclassified == 0 ? "" : string(", unclassified ", t.unclassified), ")")
+    isequal(t.unclassified, 0) ? "" : string(", unclassified ", t.unclassified), ")")
 
 # Instructions whose operands the same-code check compares: the classified memory instructions,
 # and by name the loads, stores and atomics outside the classifier's table (LDGMC, UTMALDG) and
@@ -191,6 +197,8 @@ memory_sites(t; spaces = (:local, :global))                   # per source line,
 ```
 """
 function memory_traffic(mix, ic::InstructionCounters)
+    ic.launches == 1 || throw(ArgumentError("memory_traffic: this entry is the sum of $(ic.launches) launches " *
+        "(`hw_counter_instructions(...; combine = true)`), in which what an instruction did in each launch is lost: join the entries of the default reader"))
     why = _traffic_mismatch(mix, ic)
     why === nothing || throw(ArgumentError("memory_traffic: the profile of $(first(split(ic.kernel, '('))) is not of this code: $why"))
     col(name) = name in ic.counters ? ic[name] : nothing
@@ -210,19 +218,22 @@ function memory_traffic(mix, ic::InstructionCounters)
     bump!(k, n) = (acc[k] = get(acc, k, 0) + n)
     accesses = MeasuredAccess[]
     classified = falses(length(ic))
+    unplaced = 0        # accesses the classes have no key for (an atomic the profiler calls local)
     for a in mix.accesses
         i = at[a.offset]
         classified[i] = true
         n = Int(executed[i])
         nt = get_(threads, i)
-        made = isequal(nt, 0) ? 0 : n      # reached, and no thread took the predicate: no access
+        made = ismissing(nt) ? n : min(n, nt)      # a warp execution with an access has a thread that took the predicate
         g, loc = get_(sectors, i), get_(locals, i)
         space = _measured_space(types === nothing ? "" : types[i], a.space, g, loc)
         bits = widths === nothing ? nothing : tryparse(Int, widths[i])
+        # the sectors of the access's space, and those of the other space when it counted some too
+        has_global, has_local = space in (:global, :generic) || coalesce(g, 0) > 0, space in (:local, :generic) || coalesce(loc, 0) > 0
         push!(accesses, MeasuredAccess(a, n, made, nt, space, nt * (bits === nothing ? a.bytes : bits ÷ 8),
-            space in (:global, :generic) ? g : missing, space in (:global, :generic) ? get_(ideal, i) : missing,
-            space in (:local, :generic) ? loc : missing, get_(samples, i)))
-        bump!(Symbol(space, :_, a.op), made)
+            has_global ? g : missing, has_global ? get_(ideal, i) : missing, has_local ? loc : missing, get_(samples, i)))
+        key = Symbol(space, :_, a.op)
+        key in TRAFFIC_CLASSES ? bump!(key, made) : (unplaced += made)
         if space === :local && a.op !== :atomic
             a.spill && bump!(Symbol(:spill_, a.op), made)
             a.space === :generic && bump!(Symbol(:local_generic_, a.op), made)
@@ -230,7 +241,8 @@ function memory_traffic(mix, ic::InstructionCounters)
     end
     # what the profiler calls a memory access and the listing's classifier does not know
     labelled(i) = (types !== nothing && !isempty(types[i])) || (kinds !== nothing && !isempty(kinds[i]))
-    unclassified = sum(i -> classified[i] || !labelled(i) ? 0 : Int(executed[i]), 1:length(ic); init = 0)
+    unclassified = types === nothing && kinds === nothing ? missing :
+        unplaced + sum(i -> classified[i] || !labelled(i) ? 0 : Int(executed[i]), 1:length(ic); init = 0)
     memory = TrafficCounts(ntuple(k -> get(acc, TRAFFIC_CLASSES[k], 0), length(TRAFFIC_CLASSES)))
     all_samples = samples === nothing || any(ismissing, samples) ? missing : Int(sum(samples))
     return MemoryTraffic(ic.kernel, ic.launches, Int(sum(executed)), all_samples, accesses, memory, unclassified,
@@ -244,46 +256,56 @@ function memory_traffic(mix, ics::AbstractVector{InstructionCounters}; kernel = 
     hits = findall(isnothing, why)
     isempty(hits) && throw(ArgumentError("memory_traffic: no kernel of the collection has this code. " *
         join(unique!(["$(first(split(ic.kernel, '('))): $w" for (ic, w) in zip(ics, why)]), "; ")))
+    # Builds of one shape (specializations, or one name compiled twice with another constant): the launches that
+    # also have every operand of the listing, when there are any.
+    exact = filter(i -> _traffic_mismatch(mix, ics[i]; strict = true) === nothing, hits)
+    isempty(exact) || (hits = exact)
     names = unique!([ics[i].kernel for i in hits])
-    if length(names) > 1      # specializations of one shape: the one that also has every operand of the listing
-        exact = filter(i -> _traffic_mismatch(mix, ics[i]; strict = true) === nothing, hits)
-        length(unique!([ics[i].kernel for i in exact])) == 1 && (hits = exact; names = [ics[first(exact)].kernel])
-    end
     length(names) == 1 || throw(ArgumentError("memory_traffic: $(length(names)) kernels of the collection have this code and it does " *
         "not tell them apart: $(join(_where_names_differ(names), ", ")). Select one with `kernel` (a substring or a Regex of its name)"))
     return _sum_traffic([memory_traffic(mix, ics[i]) for i in hits])
 end
 
-# Long demangled names from where they first differ, with a little before: `…Val<___4__5…`
+# Long demangled names, each from where it leaves the name it shares most with, with a little before: `…Val<___4__5…`
 function _where_names_differ(names)
     cs = map(collect, names)
-    d = something(findfirst(j -> any(c -> j > length(c) || c[j] != cs[1][j], cs), 1:maximum(length, cs)), 1)
-    from = max(1, d - 24)
-    return [string("`", from > 1 ? "…" : "", String(c[from:min(end, d + 56)]), length(c) > d + 56 ? "…" : "", "`") for c in cs]
+    common(a, b) = something(findfirst(j -> j > length(a) || j > length(b) || a[j] != b[j], 1:max(length(a), length(b)) + 1), 1) - 1
+    return map(eachindex(cs)) do i
+        c = cs[i]
+        d = maximum(common(c, cs[j]) for j in eachindex(cs) if j != i; init = 0) + 1
+        from = max(1, d - 24)
+        string("`", from > 1 ? "…" : "", String(c[from:min(end, d + 56)]), length(c) > d + 56 ? "…" : "", "`")
+    end
 end
 
 # Launches of one kernel, each joined on its own, as one result. An instruction is one entry per
-# address space it went to; a field is summed over the launches in which the instruction ran and
-# is `missing` if one of those lacks it (a partial sum is not reported as a total).
+# address space it accessed. A field is summed over the launches in which the instruction accessed
+# memory and is `missing` if one of those lacks it (a partial sum is not reported as a total); a
+# launch that reached the instruction without an access adds its executions and nothing else, and
+# samples are summed over every launch (a sample needs no execution of the instruction).
 function _sum_traffic(ts::Vector{MemoryTraffic})
     length(ts) == 1 && return only(ts)
+    total(f, ms) = (vs = map(f, ms); any(ismissing, vs) ? missing : sum(vs; init = 0))
     accesses = MeasuredAccess[]
     for i in eachindex(first(ts).accesses)      # one listing: the same accesses in the same order
         ms = [t.accesses[i] for t in ts]
-        ran = filter(m -> m.executed > 0, ms)
-        isempty(ran) && (push!(accesses, first(ms)); continue)
-        for space in unique!([m.space for m in ran])
-            g = filter(m -> m.space === space, ran)
-            total(f) = (vs = map(f, g); any(ismissing, vs) ? missing : sum(vs))
-            push!(accesses, MeasuredAccess(first(g).access, sum(m -> m.executed, g), sum(m -> m.accessed, g), total(m -> m.thread_executed),
-                space, total(m -> m.bytes), total(m -> m.sectors), total(m -> m.sectors_ideal), total(m -> m.local_sectors),
-                total(m -> m.samples)))
+        active = filter(m -> m.accessed > 0, ms)
+        spaces = isempty(active) ? [first(ms).space] : unique!([m.space for m in active])
+        for (k, space) in enumerate(spaces)
+            g = filter(m -> m.space === space, active)
+            rest = k == 1 ? filter(m -> m.accessed == 0, ms) : MeasuredAccess[]     # reached without an access: with the first entry
+            src = isempty(g) ? rest : g
+            push!(accesses, MeasuredAccess(first(ms).access, sum(m -> m.executed, g; init = 0) + sum(m -> m.executed, rest; init = 0),
+                sum(m -> m.accessed, g; init = 0), total(m -> m.thread_executed, [g; rest]), space, total(m -> m.bytes, src),
+                total(m -> m.sectors, src), total(m -> m.sectors_ideal, src), total(m -> m.local_sectors, src),
+                total(m -> m.samples, [g; rest])))
         end
     end
     memory = TrafficCounts(ntuple(k -> sum(t -> t.memory[k], ts), length(TRAFFIC_CLASSES)))
     samples = any(t -> ismissing(t.samples), ts) ? missing : sum(t -> t.samples, ts)
+    unclassified = any(t -> ismissing(t.unclassified), ts) ? missing : sum(t -> t.unclassified, ts)
     return MemoryTraffic(first(ts).kernel, sum(t -> t.launches, ts), sum(t -> t.executed, ts), samples, accesses, memory,
-        sum(t -> t.unclassified, ts), first(ts).line_info)
+        unclassified, first(ts).line_info)
 end
 
 """
@@ -336,10 +358,10 @@ of the static method. One row per site, a Tables.jl table:
   site's accesses address, the tool's theoretical count. A gather and a private-array read at a
   per-thread index rank above a coalesced access that runs as often. It is a ranking of
   demand, not a measurement of what limits the kernel: an access served from cache weighs the
-  same as one that goes to DRAM, so hold the top rows against the kernel's cache hit rate
-  (`:l2`) and throughputs (`:limiter`);
-- `:excess` — sectors beyond the tool's ideal number on the global accesses: uncoalesced
-  access and divergence both raise it;
+  same as one that goes to DRAM. The kernel's cache hit rate (`:l2`) and throughputs
+  (`:limiter`) say whether memory limits the kernel, not which line does;
+- `:excess` — sectors beyond the tool's ideal number on the global accesses. The ideal is for
+  the threads that took part, so the excess depends on how many did as well as on the layout;
 - `:executed` — executed memory instructions, the measured counterpart of the static table;
 - `:bytes` — bytes the threads moved; `:samples` — samples of the program counter on the site's
   memory instructions (the kernel's total, on any instruction, is `traffic.samples`);
