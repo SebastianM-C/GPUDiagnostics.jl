@@ -189,7 +189,13 @@ Returns a [`KernelResources`](@ref) (registers, local/spill and shared memory, `
   `binary_version` the kernel was built for, plus the `ptxas --verbose` figures of a
   regenerated compile with the kernel's own options: `ptxas_registers`, `stack_frame_bytes`
   (the call-ABI / private-array frame), `spill_store_bytes`, `spill_load_bytes` (true
-  register spills — the driver's local-memory figure lumps both together),
+  register spills — the driver's local-memory figure lumps both together; these three are the
+  kernel's entry function's), `callee_spill_store_bytes` / `callee_spill_load_bytes` (the same
+  for the device functions assembled out of line, summed), `exception_helper_spill_store_bytes`
+  / `exception_helper_spill_load_bytes` (for the exception path, see
+  [`is_exception_helper`](@ref); entry + callee + exception helper equals the tagged
+  `spill_*_bytes` of [`kernel_instruction_mix`](@ref)), `callee_stack_frame_bytes_max` (the
+  largest stack frame among the out-of-line functions),
   `cumulative_stack_bytes` (absent when ptxas does not print it), and `ptxas_functions`, the device functions assembled
   out-of-line (a non-empty list beyond the runtime's exception helpers means Julia did not
   inline them; compare `CUDABackend(always_inline = true)`). `ptxas_matches_attributes`
@@ -313,6 +319,12 @@ function _parse_amdgpu_kernel_info(asm::AbstractString)
     return info
 end
 
+# One `Function properties for <name>` block of `ptxas --verbose`: a function of the kernel's
+# code (the entry, or a device function assembled out of line) with its own stack frame and the
+# bytes of spill stores and loads the allocator emitted in it (width x instructions, static).
+const _PtxasFunction = NamedTuple{(:name, :entry, :stack_frame_bytes, :spill_store_bytes, :spill_load_bytes),
+    Tuple{String, Bool, Int, Int, Int}}
+
 # Parse `ptxas --verbose` output for the entry function: its stack frame / spill bytes and
 # register count, plus the names of the other functions ptxas assembled (device functions
 # Julia left out of line — the runtime's exception helpers always appear). ptxas prints:
@@ -330,6 +342,7 @@ function _parse_ptxas_verbose(log::AbstractString)
     m === nothing || (entry = m[1])
     current = nothing
     others = String[]
+    funcs = _PtxasFunction[]
     for line in eachline(IOBuffer(log))
         m = match(r"Function properties for (\S+)", line)
         if m !== nothing
@@ -338,10 +351,14 @@ function _parse_ptxas_verbose(log::AbstractString)
             continue
         end
         m = match(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads", line)
-        if m !== nothing && current == entry
-            info["stack_frame_bytes"] = parse(Int, m[1])
-            info["spill_store_bytes"] = parse(Int, m[2])
-            info["spill_load_bytes"] = parse(Int, m[3])
+        if m !== nothing && current !== nothing
+            f = _PtxasFunction((String(current), current == entry, parse(Int, m[1]), parse(Int, m[2]), parse(Int, m[3])))
+            push!(funcs, f)
+            if f.entry      # the entry function's own figures: callees are reported separately below
+                info["stack_frame_bytes"] = f.stack_frame_bytes
+                info["spill_store_bytes"] = f.spill_store_bytes
+                info["spill_load_bytes"] = f.spill_load_bytes
+            end
             continue
         end
         # ptxas may leave the cumulative stack out ("Used 10 registers, used 0 barriers"); the key is then absent.
@@ -352,6 +369,26 @@ function _parse_ptxas_verbose(log::AbstractString)
             ms === nothing || (info["cumulative_stack_bytes"] = parse(Int, ms[1]))
         end
     end
+    isempty(funcs) || merge!(info, _ptxas_callee_figures(filter(f -> !f.entry, funcs)))
     isempty(others) || (info["ptxas_functions"] = others)   # the entry name itself is mangled noise
     return info
+end
+
+# What `kernel_resources(...).isa` reports about the functions assembled out of line, from their
+# `_PtxasFunction` blocks (the entry function is not among `callees`). Two disjoint groups, so
+# that entry + callee + exception helper is the whole kernel and equals the tagged spill bytes
+# of its listing: the device functions Julia did not inline, and the exception path
+# (`is_exception_helper`: by name, so a misfiled function moves bytes between the two groups
+# and leaves their sum right). Frames are live along one call chain only and ptxas prints the
+# cumulative stack itself, so only the largest callee frame is reported, not a sum.
+function _ptxas_callee_figures(callees::Vector{_PtxasFunction})
+    helpers = filter(f -> is_exception_helper(f.name), callees)
+    others = filter(f -> !is_exception_helper(f.name), callees)
+    total(fs, field) = sum((getfield(f, field) for f in fs); init = 0)
+    return Dict{String, Any}(
+        "callee_spill_store_bytes" => total(others, :spill_store_bytes),
+        "callee_spill_load_bytes" => total(others, :spill_load_bytes),
+        "exception_helper_spill_store_bytes" => total(helpers, :spill_store_bytes),
+        "exception_helper_spill_load_bytes" => total(helpers, :spill_load_bytes),
+        "callee_stack_frame_bytes_max" => maximum((f.stack_frame_bytes for f in callees); init = 0))
 end

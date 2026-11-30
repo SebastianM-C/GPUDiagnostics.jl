@@ -438,10 +438,31 @@ end
         @test pi["ptxas_registers"] == 128 && pi["cumulative_stack_bytes"] == 1712
         @test pi["ptxas_functions"] == ["gpu_report_exception", "julia_GPUCubicSpline_15704", "julia__140_15713"]
         @test !haskey(pi, "ptxas_entry")
+        # the functions assembled out of line: device functions and the exception path, separately
+        @test pi["callee_spill_store_bytes"] == 0 && pi["callee_spill_load_bytes"] == 8
+        @test pi["exception_helper_spill_store_bytes"] == 0 && pi["exception_helper_spill_load_bytes"] == 0
+        @test pi["callee_stack_frame_bytes_max"] == 0
+        pc = _parse_ptxas_verbose("""
+        ptxas info    : Compiling entry function '_Z1k' for 'sm_89'
+        ptxas info    : Function properties for _Z1k
+            184 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+        ptxas info    : Used 32 registers, used 0 barriers, 184 bytes cumulative stack size
+        ptxas info    : Function properties for julia_spilling_callee_2703
+            64 bytes stack frame, 336 bytes spill stores, 344 bytes spill loads
+        ptxas info    : Function properties for gpu_report_exception
+            16 bytes stack frame, 24 bytes spill stores, 32 bytes spill loads
+        ptxas info    : Function properties for julia_throw_boundserror_1537
+            0 bytes stack frame, 4 bytes spill stores, 0 bytes spill loads
+        """)
+        @test (pc["stack_frame_bytes"], pc["spill_store_bytes"], pc["spill_load_bytes"]) == (184, 8, 8)   # the entry function's, as before
+        @test (pc["callee_spill_store_bytes"], pc["callee_spill_load_bytes"]) == (336, 344)
+        @test (pc["exception_helper_spill_store_bytes"], pc["exception_helper_spill_load_bytes"]) == (28, 32)
+        @test pc["callee_stack_frame_bytes_max"] == 64
         @test isempty(_parse_ptxas_verbose("ptxas fatal   : Unresolved extern function\n"))
         # CUDA 13 ptxas may leave the cumulative stack off the register line
         p0 = _parse_ptxas_verbose("ptxas info    : Compiling entry function '_Z1k' for 'sm_120a'\nptxas info    : Function properties for _Z1k\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 10 registers, used 0 barriers\n")
         @test p0["ptxas_registers"] == 10 && !haskey(p0, "cumulative_stack_bytes")
+        @test p0["callee_spill_store_bytes"] == 0 && p0["exception_helper_spill_load_bytes"] == 0   # no callees: zeros, not absent
         # comment-only dumps (no metadata) still yield the figures; CDNA's AGPR line is picked up
         info2 = _parse_amdgpu_kernel_info("; NumSgprs: 40\n; NumVgprs: 64\n; NumAgprs: 8\n; TotalNumVgprs: 72\n; ScratchSize: 0\n; Occupancy: 8\n")
         @test info2["sgpr_count"] == 40 && info2["agpr_count"] == 8 && info2["total_vgpr_count"] == 72 && info2["scratch_bytes"] == 0
@@ -861,6 +882,20 @@ end
         @test any(r -> occursin("CUDACore", r.site) && r.hot_loop == 0, rows)
         @test rows[1].stack == [(file = "./float.jl", line = 492), (file = "/example/kernels_cuda.jl", line = 28)]   # ptxas files the load under its `+`
         @test only(memory_sites(pr; hot_loop = true)).site == rows[1].site
+        # where each access sits: its offset in the kernel's one code block, and its function
+        entry = "_Z9k_private13CuDeviceArrayI7Float32Li1ELi1EES1_S_I5Int32Li1ELi1EES2_"
+        @test unique(a.function_name for a in pr.accesses) == [entry, "gpu_report_exception", "gpu_signal_exception", "julia_throw_boundserror_1537"]
+        @test first(pr.accesses).offset == 0x130 && first(pr.accesses).opcode == "LDG.E"
+        @test issorted([a.offset for a in pr.accesses]; lt = <=)                  # one code block: offsets never restart per function
+        @test all(a -> a.function_name == entry, filter(a -> a.hot_loop, pr.accesses))
+        # the exception path by function: all of this kernel's generic instructions and 9 of its local stores
+        @test is_exception_helper("gpu_report_exception") && is_exception_helper("gpu_signal_exception") && is_exception_helper("julia_throw_boundserror_1537")
+        @test !is_exception_helper(entry) && !is_exception_helper("julia_spilling_callee_2703") && !is_exception_helper("gpu_malloc")
+        @test all(a -> is_exception_helper(a.function_name), filter(a -> a.space === :generic, pr.accesses))
+        user_rows = memory_sites(pr; functions = !is_exception_helper)
+        @test [(r.site, r.accesses) for r in user_rows] == [("/example/kernels_cuda.jl:28", 33), ("/example/kernels_cuda.jl:25", 8)]
+        @test sum(r.accesses for r in rows) - sum(r.accesses for r in user_rows) == 9
+        @test isempty(memory_sites(pr; spaces = (:generic,), functions = !is_exception_helper))
         @test first(memory_sites(pr; frame = first)).site == "./float.jl:492"
         @test sum(r.accesses for r in memory_sites(pr; spaces = (:generic,))) == pr.memory.generic_load + pr.memory.generic_store + pr.memory.generic_atomic
         @test_throws ArgumentError memory_sites(pr; spaces = (:texture,))
@@ -879,6 +914,9 @@ end
         pb = instruction_mix(fx("private_gfx90a.s"), :amd)
         @test covers(pb) && pb.memory.local_store == 64 && pb.memory.global_store == 1
         @test all(a -> startswith(a.opcode, "buffer_"), filter(a -> a.space === :local, pb.accesses))
+        # AMD listings are assembly text: no offsets; the function is the label the code follows
+        @test all(a -> ismissing(a.offset), pa.accesses)
+        @test only(unique(a.function_name for a in pa.accesses)) == "_Z9k_private14ROCDeviceArrayI7Float32Li1ELi1EES1_S_I5Int32Li1ELi1EES2_"
 
         # opcode grammar: spaces, widths, what is not memory
         amd = instruction_mix("""
@@ -911,6 +949,23 @@ end
             (:local, :load, 4, false), (:global, :atomic, 8, false), (:generic, :atomic, 4, false), (:shared, :load, 2, false)]
         @test !sass.line_info && first(memory_sites(sass)).site == "(no line info)"
         @test sass.memory.spill_store == 1 && sass.memory.local_store == 1 && sass.memory.local_load == 1
+        @test [a.offset for a in sass.accesses] == [0x00, 0x10, 0x20, 0x30, 0x40, 0x50]
+        @test all(a -> ismissing(a.offset) && a.function_name == "k", amd.accesses)
+        # a callee assembled out of line: its own label inside the kernel's code block, offsets running on
+        two = instruction_mix(raw"""
+        _Z1kv:
+        .text._Z1kv:
+        /*0000*/ STL [R1], R8 ;
+        /*0010*/ CALL.REL.NOINC `($_Z1kv$julia_callee_12) ;
+        /*0020*/ EXIT ;
+        $_Z1kv$julia_callee_12:
+        /*0030*/ LD.E.64 R4, [R2.64] ;
+        .L_x_1:
+        /*0040*/ LDL R5, [R1] ;
+        /*0050*/ RET.REL.NODEC R20 `(_Z1kv) ;
+        """, :nvidia)
+        @test [(a.function_name, a.offset, a.space) for a in two.accesses] ==
+            [("_Z1kv", 0x00, :local), ("julia_callee_12", 0x30, :generic), ("julia_callee_12", 0x40, :local)]
 
         # line tables: nvdisasm's inlining chain and the AMDGPU printer's `.loc` comments, innermost first
         lined = instruction_mix("""

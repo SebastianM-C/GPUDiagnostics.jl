@@ -312,6 +312,7 @@ struct MixBlock
     loop_note::Union{Nothing, Tuple{String, Int}}   # LLVM asm-printer loop annotation (header label, depth)
     ir_name::Union{Nothing, String}   # the IR basic-block name the asm printer comments after the label (AMD)
     mem::Vector{_RawAccess}       # the block's memory instructions, in order
+    func::String                  # the function of the listing the block is in (entry or an out-of-line callee)
 end
 
 # AtomicExpand's fallback paths for a generic-pointer atomic: never executed for device memory.
@@ -341,11 +342,12 @@ function _parse_amd_isa(text::AbstractString)
     unlabelled = 0
     mem = _RawAccess[]
     stack = SourceFrame[]      # the source stack of the last `.loc`
+    func = ""                  # the function the current block is in
     function finish!()
         (label === nothing && isempty(opcodes)) && return
         lbl = label === nothing ? "%entry" : label
         last_op = isempty(opcodes) ? "" : opcodes[end]
-        push!(blocks, MixBlock(lbl, opcodes, targets, !(last_op in _AMD_TERMINATORS), note, ir_name, mem))
+        push!(blocks, MixBlock(lbl, opcodes, targets, !(last_op in _AMD_TERMINATORS), note, ir_name, mem, func))
         opcodes = String[]; targets = String[]; note = nothing; ir_name = nothing; mem = _RawAccess[]
         return
     end
@@ -365,6 +367,7 @@ function _parse_amd_isa(text::AbstractString)
         elseif is_label
             finish!()
             label = m[1]
+            _is_function_label(label) && (func = _function_name(label))
             ir_name = (n = match(_AMD_IR_NAME, line)) === nothing ? nothing : String(n[1])
         elseif (m = match(_AMD_UNLABELLED_BLOCK, line)) !== nothing
             finish!()
@@ -410,7 +413,7 @@ end
 # its comment annotations with runs of thousands of spaces (`STL.64 [R1+0xc48], R62 ␣…␣
 # (*"SpillRefill"*) ;`), and a lazy operand group before a `\s*;?\s*$` tail backtracks
 # quadratically across them, into PCRE's match limit on a large kernel.
-const _SASS_INSTR = r"^\s*/\*[0-9a-f]+\*/\s+(?:(@!?U?P[0-9T])\s+)?([A-Z][A-Z0-9_.]*)([^;]*)"
+const _SASS_INSTR = r"^\s*/\*([0-9a-f]+)\*/\s+(?:(@!?U?P[0-9T])\s+)?([A-Z][A-Z0-9_.]*)([^;]*)"
 
 function _parse_sass(text::AbstractString)
     blocks = MixBlock[]
@@ -421,11 +424,12 @@ function _parse_sass(text::AbstractString)
     mem = _RawAccess[]
     stack = SourceFrame[]      # the inlining chain of the last `//## File` group, innermost first
     in_group = false
+    func = ""                  # the function the current block is in
     function finish!()
         (label === nothing && isempty(opcodes)) && return
         # code after an unconditional terminator without a label: reachable by nothing
         lbl = label === nothing ? "%bb." * string(length(blocks)) : label
-        push!(blocks, MixBlock(lbl, opcodes, targets, fall, nothing, nothing, mem))
+        push!(blocks, MixBlock(lbl, opcodes, targets, fall, nothing, nothing, mem, func))
         opcodes = String[]; targets = String[]; fall = true; mem = _RawAccess[]
         return
     end
@@ -443,15 +447,16 @@ function _parse_sass(text::AbstractString)
         if m !== nothing
             finish!()
             label = m[1]
+            _is_function_label(label) && (func = _function_name(label))
             continue
         end
         m = match(_SASS_INSTR, line)
         m === nothing && continue
-        pred, op, operands = m[1], m[2], strip(m[3])
+        offset, pred, op, operands = parse(Int, m[1]; base = 16), m[2], m[3], strip(m[4])
         push!(opcodes, op)
         in_group = false
         # `@!PT LDS RZ, [RZ]` is ptxas padding: a never-true predicate, no access
-        a = pred in ("@!PT", "@!UPT") ? nothing : _sass_access(op, operands, (!isempty(stack) && stack[1].line == 0) ? SourceFrame[] : stack)
+        a = pred in ("@!PT", "@!UPT") ? nothing : _sass_access(op, operands, (!isempty(stack) && stack[1].line == 0) ? SourceFrame[] : stack, offset)
         a === nothing || push!(mem, a)
         base = split(op, '.')[1]
         unconditional = pred === nothing || pred == "@PT" || pred == "@UPT"
@@ -643,13 +648,15 @@ prints it) or `:nvidia` (SASS as `nvdisasm --print-code` prints it). Fields:
   [`MEMORY_CLASSES`](@ref) (`hot_loop.memory` and every loop's `memory` for the loops): the
   same instructions as the `mem_*` / `lds` classes, split by where the data lives. `local_*` is
   NVIDIA local memory / AMD scratch, and its `spill_*` subset is what the register allocator
-  tagged (nvdisasm's `(*"SpillRefill"*)`, the AMDGPU printer's `; N-byte Folded Spill/Reload`):
-  `local_load - spill_load` is private arrays, call-ABI stack slots and copies of kernel
-  parameters indexed at run time. AMD atomic-expansion fallback blocks are left out, as in
-  `atomic_fallback`;
+  tagged (nvdisasm's `(*"SpillRefill"*)`, the AMDGPU printer's `; N-byte Folded Spill/Reload`).
+  The untagged rest, `local_load - spill_load`, is private arrays, call-ABI stack slots and
+  copies of kernel parameters indexed at run time, and in a very large function also stack
+  slots the allocator fills without the tag (see [`MEMORY_CLASSES`](@ref)). AMD
+  atomic-expansion fallback blocks are left out, as in `atomic_fallback`;
 - `accesses` — every one of those instructions as a [`MemoryAccess`](@ref), with its source
   stack when the listing carries line information (nvdisasm `--print-line-info-inline`, the
-  AMDGPU printer's `.loc` comments); [`memory_sites`](@ref) groups them by source line;
+  AMDGPU printer's `.loc` comments), its offset in the code and the function it is in;
+  [`memory_sites`](@ref) groups them by source line;
 - `line_info` — whether any memory instruction carries a source stack (a kernel compiled at
   debug level 0, `julia -g0`, has none).
 """
@@ -696,7 +703,7 @@ function instruction_mix(text::AbstractString, vendor::Symbol)
     for (i, b) in enumerate(blocks)
         _is_atomic_fallback(b) && continue
         for a in b.mem
-            push!(accesses, MemoryAccess(a.opcode, a.space, a.op, a.bytes, a.spill, b.label, i in hot_blocks, a.stack))
+            push!(accesses, MemoryAccess(a.opcode, a.space, a.op, a.bytes, a.spill, b.label, i in hot_blocks, a.stack, a.offset, b.func))
         end
     end
     memory = reduce(_add_memory, block_memory; init = _zero_memory())

@@ -54,12 +54,24 @@ LLVM's AMDGPU backend promotes private arrays it cannot keep in registers to LDS
 kernel's maximum block size. `kernel_resources` reports that reservation — not what the source
 declared — because the reservation is what caps resident blocks per CU.
 
-## Nsight Compute's "local memory spilling" counts the call ABI too
+## Local memory is more than register spills
 
-On NVIDIA, out-of-line device functions round-trip sret/byval frames through local memory; ncu
-labels that as spilling. `kernel_resources` separates the call-ABI stack frame from true register
-spills via `ptxas --verbose`, and `CUDABackend(always_inline = true)` removes the out-of-line
-functions altogether (a 2.48× win on one production kernel).
+On NVIDIA, a device function that was not inlined takes and returns aggregates through local
+memory, and a private array indexed at run time lives there too. Every figure named after local
+memory counts all of it: the driver's `local_mem_bytes`, Nsight Compute's local-memory tables and
+its local load and store counters (`sass__inst_executed_local_*`,
+`smsp__sass_inst_executed_op_local_*`, which include the generic `LD` / `ST` that go to local
+memory). Reading any of them as spilling overstates the spills.
+
+Three things do separate them: `ptxas --verbose` (`stack_frame_bytes` against
+`spill_store_bytes` in `kernel_resources` for the kernel's entry function, `callee_spill_*_bytes`
+for the functions that were not inlined), the allocator's
+tags in the listing (`memory.spill_*` in `kernel_instruction_mix`, every function), and Nsight
+Compute's `sass__inst_executed_register_spilling`. On sm_90 with Nsight Compute 2026.1.0 that
+counter equalled the executed count on the tagged instructions in every kernel checked, and
+read 0 for a kernel whose only local traffic was an aggregate passed to a function that was not
+inlined. `CUDABackend(always_inline = true)` removes the out-of-line functions altogether (a
+2.48× win on one production kernel).
 
 ## The AMD ISA dump regenerates with default compile options
 

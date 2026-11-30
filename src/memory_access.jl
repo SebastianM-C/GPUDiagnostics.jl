@@ -50,8 +50,21 @@ of each load and store class (`<class>_bytes`: access width × instructions, i.e
 through the code moves per thread).
 
 `local_load` includes `spill_load`, as Nsight Compute's local-memory counters include spills, so
-`local_load - spill_load` is the private-array / stack part. Counts are static: code, not
-execution (read the hot loop's breakdown for the per-iteration figure).
+`local_load - spill_load` is the part the allocator did not tag. It is private arrays and the
+call-ABI stack in ordinary kernels. Two things it is not:
+
+- it leaves out the `generic_*` accesses of a device function that received a private aggregate
+  by address: the instruction does not name the space, the access is local when it runs, and
+  Nsight Compute counts it as local (per instruction through `memory_type`, and in its local
+  load and store counters, which resolve a generic access to where it went);
+- in a very large function ptxas can keep values in stack slots without tagging the accesses
+  (seen for a generated straight-line function of 64 unknowns: 32 to 40 registers used, a 25 to
+  30 kB frame, half of the executed local accesses untagged with no array or call behind them),
+  and Nsight Compute's spill counter does not count those either.
+
+Counts are static: code, not execution. A share of static instructions is not a share of
+executed ones (cold exception paths dilute it, loops concentrate it): read the hot loop's
+breakdown for the per-iteration figure, and counters for the measured one.
 """
 const MEMORY_CLASSES = (:global_load, :global_store, :global_atomic, :generic_load, :generic_store, :generic_atomic,
     :local_load, :local_store, :spill_load, :spill_store, :shared_load, :shared_store, :shared_atomic,
@@ -72,10 +85,22 @@ const SourceFrame = NamedTuple{(:file, :line), Tuple{String, Int}}
 One memory instruction of a kernel's machine code, as listed in `InstructionMix.accesses`:
 `opcode`, `space` (one of [`MEMORY_SPACES`](@ref)), `op` (`:load`, `:store`, `:atomic`),
 `bytes` (access width per lane), `spill` (the register allocator emitted it as a spill or
-refill), `block` (label of its basic block), `hot_loop` (whether it lies in the mix's hot loop)
-and `stack` (its source stack, innermost first; empty when the listing carries no line
-information for it). Instructions in AMD atomic-expansion fallback blocks are not listed (see
-`atomic_fallback` in [`MIX_CLASSES`](@ref)).
+refill), `block` (label of its basic block), `hot_loop` (whether it lies in the mix's hot loop),
+`stack` (its source stack, innermost first; empty when the listing carries no line
+information for it), and where it sits in the listing:
+
+- `offset` — the instruction's byte offset from the start of the kernel's code, as nvdisasm
+  prints it (`/*0790*/`). A kernel and the device functions assembled out of line with it share
+  one code block, so the offset identifies the instruction: it is the address Nsight Compute
+  reports for a per-instruction metric minus the address of the kernel's first instruction.
+  `missing` for AMD, whose listing is assembly text without addresses;
+- `function_name` — the function of the listing the instruction belongs to: the kernel's entry
+  function, or a device function that was not inlined (`gpu_report_exception`, a `julia_…`
+  callee), named as `ptxas --verbose` and the LLVM IR name it. Julia numbers a callee per
+  compilation (`julia_f_2703`, `julia_f_3991`), so compare such names without the suffix.
+
+Instructions in AMD atomic-expansion fallback blocks are not listed (see `atomic_fallback` in
+[`MIX_CLASSES`](@ref)).
 """
 struct MemoryAccess
     opcode::String
@@ -86,11 +111,23 @@ struct MemoryAccess
     block::String
     hot_loop::Bool
     stack::Vector{SourceFrame}
+    offset::Union{Int, Missing}
+    function_name::String
 end
 
 # What the parsers record per memory instruction, before the loop nest is known.
-const _RawAccess = NamedTuple{(:opcode, :space, :op, :bytes, :spill, :stack),
-    Tuple{String, Symbol, Symbol, Int, Bool, Vector{SourceFrame}}}
+const _RawAccess = NamedTuple{(:opcode, :space, :op, :bytes, :spill, :stack, :offset),
+    Tuple{String, Symbol, Symbol, Int, Bool, Vector{SourceFrame}, Union{Int, Missing}}}
+
+# A label that starts a function of the listing, not a basic block: the entry (`_Z…:` and
+# nvdisasm's `.text._Z…:` after it), a callee (`$<kernel>$<name>:` in SASS, `julia_…:` in AMD
+# assembly). Block labels are `.L…` on both vendors.
+_is_function_label(label::AbstractString) = !startswith(label, ".L") && !startswith(label, "%")
+function _function_name(label::AbstractString)
+    m = match(r"^\$.*\$([^$]+)$", label)          # `$<kernel>$<callee>`
+    m === nothing || return String(m[1])
+    return String(startswith(label, ".text.") ? chopprefix(label, ".text.") : label)
+end
 
 _zero_memory() = MemoryCounts(ntuple(_ -> 0, length(MEMORY_CLASSES)))
 _add_memory(a::MemoryCounts, b::MemoryCounts) = MemoryCounts(ntuple(i -> a[i] + b[i], length(MEMORY_CLASSES)))
@@ -138,10 +175,10 @@ function _sass_width(op::AbstractString)
     return 4
 end
 
-function _sass_access(op::AbstractString, operands::AbstractString, stack)
+function _sass_access(op::AbstractString, operands::AbstractString, stack, offset)
     sp = get(_SASS_SPACE, split(op, '.'; limit = 2)[1], nothing)
     sp === nothing && return nothing
-    return _RawAccess((String(op), sp[1], sp[2], _sass_width(op), occursin("SpillRefill", operands), stack))
+    return _RawAccess((String(op), sp[1], sp[2], _sass_width(op), occursin("SpillRefill", operands), stack, offset))
 end
 
 # `//## File "./tuple.jl", line 34 inlined at "/k.jl", line 25` → the frame before "inlined at"
@@ -197,7 +234,7 @@ function _amd_access(op::AbstractString, rest::AbstractString, stack)
     else
         return nothing   # cache maintenance: buffer_wbl2, buffer_inv, global_wb, …
     end
-    return _RawAccess((String(op), space, kind, _amd_width(op), spill && space === :local, stack))
+    return _RawAccess((String(op), space, kind, _amd_width(op), spill && space === :local, stack, missing))
 end
 
 # `.loc 14 7 0 is_stmt 1 ; /k.jl:25 @[ ntuple.jl:68 @[ … ] ]` — the comment is the inlining
@@ -242,11 +279,28 @@ function user_frame(stack::AbstractVector)
     return i === nothing ? last(stack) : stack[i]
 end
 
+# The exception methods of GPUCompiler's runtime interface, by the LLVM names it gives them
+# (`gpu_<name>`, the same for every backend).
+const _RUNTIME_EXCEPTION_HELPERS = ("gpu_signal_exception", "gpu_report_exception", "gpu_report_exception_name",
+    "gpu_report_exception_frame", "gpu_report_oom")
+
+"""
+    is_exception_helper(function_name) -> Bool
+
+Whether a function of a kernel's code is on its exception path and never runs in a correct
+kernel: one of the runtime's exception methods (`gpu_report_exception`, `gpu_signal_exception`,
+`gpu_report_exception_name`, `gpu_report_exception_frame`, `gpu_report_oom`) or a Julia function
+compiled out of line whose name starts with `throw_` (`julia_throw_boundserror_1537`). The
+second part goes by the name alone. Use it on [`MemoryAccess`](@ref)`.function_name`, or negated
+as the `functions` filter of [`memory_sites`](@ref).
+"""
+is_exception_helper(name::AbstractString) = name in _RUNTIME_EXCEPTION_HELPERS || occursin(r"^julia_+throw_", name)
+
 _site_string(f::Nothing) = "(no line info)"
 _site_string(f) = string(f.file, ":", f.line)
 
 """
-    memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop = false) -> Vector{NamedTuple}
+    memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop = false, functions = Returns(true)) -> Vector{NamedTuple}
 
 The memory instructions of a static instruction mix ([`instruction_mix`](@ref) /
 [`kernel_instruction_mix`](@ref)) in `spaces` (any of [`MEMORY_SPACES`](@ref)), grouped by
@@ -265,8 +319,15 @@ answers "which lines put data in local memory, and is it spills or a private arr
 whose accesses are all spills is where the register allocator ran out (the line names the use
 of a spilled value, which is near, not at, the cause); a site without spills is a private
 array or stack slot, and [`IRAlloca`](@ref) in `kernel_ir_mix(…).allocas` says which one and why.
+When an alloca `escapes` to a device function, pass `spaces = (:local, :generic)`: that
+function reads it through generic accesses, which are local traffic too.
+
+`functions` is a predicate on the name of the function an instruction is in
+(`MemoryAccess.function_name`); the default keeps every function, so the rows add up to the
+mix's `memory` counts. `functions = !is_exception_helper` drops the code of the exception path
+(see [`is_exception_helper`](@ref)), which never runs in a correct kernel.
 """
-function memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop::Bool = false)
+function memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop::Bool = false, functions = Returns(true))
     spaces = Tuple(Symbol.(spaces))
     all(s -> s in MEMORY_SPACES, spaces) || throw(ArgumentError("spaces must be among $(MEMORY_SPACES), got $spaces"))
     groups = Dict{String, Vector{MemoryAccess}}()
@@ -275,6 +336,7 @@ function memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop::Boo
     for a in mix.accesses
         a.space in spaces || continue
         hot_loop && !a.hot_loop && continue
+        functions(a.function_name) || continue
         f = frame(a.stack)
         k = _site_string(f)
         haskey(groups, k) || (push!(order, k); groups[k] = MemoryAccess[]; frames[k] = f)
