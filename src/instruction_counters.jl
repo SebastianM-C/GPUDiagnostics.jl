@@ -37,7 +37,13 @@ Nsight Compute's source page. Fields:
   launches that printed a value, so it can be a partial sum;
 - `labels` — the descriptive metrics, whose names end in `_type` (`memory_type`: the address
   space the access had when it ran, `memory_access_type`, `memory_access_size_type`), as strings
-  per instruction, empty where the tool printed none.
+  per instruction, empty where the tool printed none;
+- `ordinals` — which launches these are: the position of each among the export's blocks of the
+  same kernel name (1 for the first launch of that name, 2 for the second, …), one entry per
+  summed launch. The source page has no launch ID; the raw page of the same collection lists that
+  name's launches in the same order (by ID), so the ordinals find the kernel-level counters of
+  the same launches there. Empty when not known (an entry built with the seven-argument
+  constructor of 0.8.0).
 
 `ic[name]` is the column of a numeric metric or the vector of a label.
 """
@@ -49,7 +55,11 @@ struct InstructionCounters
     counters::Vector{String}
     values::Matrix{Union{Missing, Float64}}
     labels::Dict{String, Vector{String}}
+    ordinals::Vector{Int}
 end
+# 0.8.0's constructor: the launches it holds are not known
+InstructionCounters(kernel, launches, offsets, instructions, counters, values, labels) =
+    InstructionCounters(kernel, launches, offsets, instructions, counters, values, labels, Int[])
 
 function Base.getindex(ic::InstructionCounters, name::AbstractString)
     haskey(ic.labels, name) && return ic.labels[name]
@@ -182,8 +192,9 @@ function _read_source_page(path::AbstractString)
     return blocks
 end
 
-# Blocks of the same code → one InstructionCounters, numeric columns summed.
-function _instruction_counters(blocks::Vector{_SourceBlock})
+# Blocks of the same code → one InstructionCounters, numeric columns summed; `ordinals` are the blocks'
+# positions among the export's blocks of their kernel name.
+function _instruction_counters(blocks::Vector{_SourceBlock}, ordinals::Vector{Int})
     b1 = first(blocks)
     n = length(b1.addresses)
     offsets = [Int(a - b1.addresses[1]) for a in b1.addresses]
@@ -210,7 +221,13 @@ function _instruction_counters(blocks::Vector{_SourceBlock})
             end
         end
     end
-    return InstructionCounters(b1.kernel, length(blocks), offsets, copy(b1.instructions), counters, values, labels)
+    return InstructionCounters(b1.kernel, length(blocks), offsets, copy(b1.instructions), counters, values, labels, ordinals)
+end
+
+# The position of every block among the blocks of its kernel name, in export order.
+function _block_ordinals(blocks::Vector{_SourceBlock})
+    seen = Dict{String, Int}()
+    return [seen[b.kernel] = get(seen, b.kernel, 0) + 1 for b in blocks]
 end
 
 """
@@ -222,7 +239,8 @@ per profiled launch, in the order of the export. The collection must have asked 
 per-instruction metrics: the `:traffic` preset of [`COUNTER_SETS`](@ref), or names from
 `ncu --query-metrics-collection source` (`inst_executed`, `memory_type`,
 `memory_l2_theoretical_sectors_global`, …) in `metrics`. NVIDIA only: there is no AMD
-counterpart.
+counterpart. Each entry records which launch of its kernel name it is (`ordinals`, see
+[`InstructionCounters`](@ref)).
 
 The export must be the tool's own: one block per profiled launch with the kernel's whole code,
 addresses increasing. Lines of the tool's messages (`==WARNING== …`) are skipped, an
@@ -240,18 +258,22 @@ sums several launches (`launches > 1`), which cannot tell in which launch a pred
 """
 function hw_counter_instructions(path::AbstractString; combine::Bool = false)
     blocks = _read_source_page(path)
-    combine || return [_instruction_counters([b]) for b in blocks]
+    ordinals = _block_ordinals(blocks)
+    combine || return [_instruction_counters([b], [o]) for (b, o) in zip(blocks, ordinals)]
     groups = Vector{_SourceBlock}[]
+    group_ordinals = Vector{Int}[]
     keys_ = Tuple{String, Vector{UInt64}, Vector{String}}[]
     labels = Dict{String, Vector{String}}[]      # per group: the descriptive values seen so far
-    for b in blocks
+    for (b, o) in zip(blocks, ordinals)
         key = (b.kernel, b.addresses .- first(b.addresses), b.instructions)
         i = findfirst(k -> keys_[k] == key && _labels_agree(labels[k], b), eachindex(groups))
-        i === nothing && (push!(groups, _SourceBlock[]); push!(keys_, key); push!(labels, Dict{String, Vector{String}}()); i = length(groups))
+        i === nothing && (push!(groups, _SourceBlock[]); push!(group_ordinals, Int[]); push!(keys_, key);
+            push!(labels, Dict{String, Vector{String}}()); i = length(groups))
         push!(groups[i], b)
+        push!(group_ordinals[i], o)
         _merge_labels!(labels[i], b)
     end
-    return map(_instruction_counters, groups)
+    return map(_instruction_counters, groups, group_ordinals)
 end
 
 _block_labels(b::_SourceBlock) = ((h, [_label_cell(r[j]) for r in b.rows]) for (j, h) in enumerate(b.header) if _is_label_metric(h))

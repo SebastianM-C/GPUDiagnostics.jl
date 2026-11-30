@@ -207,7 +207,11 @@ source page writes an integer template argument as `<(int)3, …>` where the raw
 captures), so a name taken from either selects here; a `Regex` is matched against the kept form. Each launch is
 joined on its own and the
 launches are summed afterwards, because what an instruction did is a fact of one launch: whether
-any thread took its predicate, and where a generic access went.
+any thread took its predicate, and where a generic access went. The source page has no launch
+ID, so each entry of `hw_counter_instructions` records which launch of its kernel name it is
+(`ordinals`: 1 for the first block of that name in the export, 2 for the second, …), and the
+joined result records the ordinals of the launches it took; the raw page lists the launches of
+a name in the same order, by ID.
 
 Every memory instruction becomes a [`MeasuredAccess`](@ref):
 

@@ -96,8 +96,11 @@ to several, so do not zip it with the listing's accesses), `memory` (counts over
 [`TRAFFIC_CLASSES`](@ref)), `unclassified` (executions of instructions the profiler labels as
 memory accesses and the classes have no place for, such as an opcode outside the classifier's
 table: 0 when there is none, `missing` when the collection has neither `memory_type` nor
-`memory_access_type` to tell) and `line_info`. [`memory_sites`](@ref) groups it by source
-line.
+`memory_access_type` to tell), `line_info`, and `ordinals`: which launches of the kernel were
+joined, as positions among the source page's launches of that kernel name
+([`InstructionCounters`](@ref)`.ordinals`), in increasing order; empty when an input did not
+record them (an `InstructionCounters` built with 0.8.0's constructor, or a `MemoryTraffic`
+built with its eight-argument one). [`memory_sites`](@ref) groups it by source line.
 """
 struct MemoryTraffic
     kernel::String
@@ -108,7 +111,11 @@ struct MemoryTraffic
     memory::TrafficCounts
     unclassified::Union{Missing, Int}
     line_info::Bool
+    ordinals::Vector{Int}
 end
+# 0.8.0's constructor: which launches were joined is not known
+MemoryTraffic(kernel, launches, executed, samples, accesses, memory, unclassified, line_info) =
+    MemoryTraffic(kernel, launches, executed, samples, accesses, memory, unclassified, line_info, Int[])
 
 Base.show(io::IO, t::MemoryTraffic) = print(io, "MemoryTraffic(", first(split(t.kernel, '(')), ": ", t.executed,
     " executed, local ", t.memory.local_load + t.memory.local_store, " (spills ",
@@ -183,7 +190,8 @@ each launch on its own and sums them. Two specializations of a kernel can pass u
 names: when they differ in a constant, the one whose every operand matches is taken; when
 their code is the same instruction for instruction, the join cannot choose and the error
 shows where the names differ. `kernel` (a substring or a `Regex` of the profiler's name)
-selects the launches to consider. Given one `InstructionCounters`, it joins that launch.
+selects the launches to consider. Given one `InstructionCounters`, it joins that launch. The
+result records which launches it joined (`ordinals`, see [`MemoryTraffic`](@ref)).
 
 A launch needs `inst_executed` with a value on every instruction. With
 `thread_inst_executed_true`, an instruction whose predicate no thread took in a launch counts
@@ -248,7 +256,7 @@ function memory_traffic(mix, ic::InstructionCounters)
     memory = TrafficCounts(ntuple(k -> get(acc, TRAFFIC_CLASSES[k], 0), length(TRAFFIC_CLASSES)))
     all_samples = samples === nothing || any(ismissing, samples) ? missing : Int(sum(samples))
     return MemoryTraffic(ic.kernel, ic.launches, Int(sum(executed)), all_samples, accesses, memory, unclassified,
-        any(m -> !isempty(m.access.stack), accesses))
+        any(m -> !isempty(m.access.stack), accesses), sort(ic.ordinals))
 end
 
 function memory_traffic(mix, ics::AbstractVector{InstructionCounters}; kernel = nothing)
@@ -326,8 +334,10 @@ function _sum_traffic(ts::Vector{MemoryTraffic})
     memory = TrafficCounts(ntuple(k -> sum(t -> t.memory[k], ts), length(TRAFFIC_CLASSES)))
     samples = any(t -> ismissing(t.samples), ts) ? missing : sum(t -> t.samples, ts)
     unclassified = any(t -> ismissing(t.unclassified), ts) ? missing : sum(t -> t.unclassified, ts)
+    # the launches joined: known only when every part knows its own
+    ordinals = any(t -> isempty(t.ordinals), ts) ? Int[] : sort!(reduce(vcat, (t.ordinals for t in ts)))
     return MemoryTraffic(first(ts).kernel, sum(t -> t.launches, ts), sum(t -> t.executed, ts), samples, accesses, memory,
-        unclassified, first(ts).line_info)
+        unclassified, first(ts).line_info, ordinals)
 end
 
 """

@@ -598,6 +598,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         fx(f) = joinpath(@__DIR__, "fixtures", "traffic", f)
         ics = hw_counter_instructions(fx("probe_source_sm90.csv"))
         @test [first(split(ic.kernel, '(')) for ic in ics] == ["gpu_traffic_gather_", "gpu_traffic_call_", "traffic_spill"]
+        @test all(ic -> ic.ordinals == [1], ics)        # each the first (only) launch of its name
         g, c, sp = ics
         @test (length(g), length(c), length(sp)) == (40, 784, 240) && all(ic -> ic.launches == 1, ics)
         @test g.offsets[1:3] == [0, 16, 32] && all(ic -> issorted(ic.offsets) && allunique(ic.offsets), ics)
@@ -642,6 +643,11 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             @test length(t) == 3 && all(ic -> ic.launches == 2, t) && executed(t[1]) == 2 * 819_200
             @test t[1]["memory_access_size_type"] == g["memory_access_size_type"]
             @test length(hw_counter_instructions(twice)) == 6 && all(ic -> ic.launches == 1, hw_counter_instructions(twice))
+            # which launch of its name each entry is: the second copy of a kernel is its second launch; a combined entry holds both
+            @test [ic.ordinals for ic in hw_counter_instructions(twice)] == [[1], [1], [1], [2], [2], [2]]
+            @test all(ic -> ic.ordinals == [1, 2], t)
+            # the join records the launches it took
+            @test memory_traffic(instruction_mix(read(fx("gather_sm90.sass"), String), :nvidia), hw_counter_instructions(twice)).ordinals == [1, 2]
         end
         # the raw page is not the source page
         @test_throws ArgumentError hw_counter_instructions(joinpath(@__DIR__, "fixtures", "ncu", "fp64_ncu.csv"))
@@ -711,6 +717,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test_throws "the listing has 40 instructions, the profile 240" memory_traffic(mg, ics[3])
         @test_throws "no kernel of the collection has this code" memory_traffic(mg, ics[2:3])
         other_name = InstructionCounters("another_kernel(int)", 1, ics[1].offsets, ics[1].instructions, ics[1].counters, ics[1].values, ics[1].labels)
+        @test isempty(other_name.ordinals)            # 0.8.0's constructor: which launch it is, is not known
         @test_throws r"2 kernels of the collection have this code and it does not tell them apart: `gpu_traffic_gather_\(Compiler[^`]*…`, `another_kernel\(int\)`" memory_traffic(mg, [ics[1], other_name])
         @test memory_traffic(mg, [ics[1], other_name]; kernel = "gather").kernel == ics[1].kernel                 # ... a name selects
         @test memory_traffic(mg, [ics[1], other_name]; kernel = r"^another").kernel == "another_kernel(int)"
@@ -726,6 +733,10 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         # launches of one kernel are joined one by one and summed
         twice = memory_traffic(mg, [ics[1], ics[1]])
         @test (twice.launches, twice.executed, twice.samples) == (2, 2 * tg.executed, 2 * tg.samples) && twice.memory == map(x -> 2x, tg.memory)
+        # the launches joined: the ordinals of the inputs; unknown when one input does not know its own
+        @test (tg.ordinals, twice.ordinals) == ([1], [1, 1]) && isempty(memory_traffic(mg, [ics[1], other_name]; kernel = r"^another").ordinals)
+        old = MemoryTraffic(tg.kernel, tg.launches, tg.executed, tg.samples, tg.accesses, tg.memory, tg.unclassified, tg.line_info)
+        @test isempty(old.ordinals) && old.memory == tg.memory          # 0.8.0's constructor still builds one
         @test [(a.executed, a.accessed, a.sectors, a.bytes) for a in twice.accesses] == [(2a.executed, 2a.accessed, 2a.sectors, 2a.bytes) for a in tg.accesses]
         # the check is over every instruction: predicate and opcode anywhere, operands on a memory instruction
         why(m) = something(GPUDiagnostics._traffic_mismatch(m, ics[1]), "")
