@@ -454,13 +454,14 @@ already cost time (rocprofv3 1.1.0 on gfx942 unless stated):
    | atomics, reductions | 0, 0 | 0, 0 |
    | lookups that are none of these / their hits (by difference) | 236,823 / 192,542 | 3,899,144 / 3,931,878 |
 
-   What these runs show: the hits are almost all write lookups, which were reported as hits (as
-   many as the write lookups or more), so the ratio is near half for a kernel none of whose reads
-   hit; the reads from the fabric between the two L2 partitions are among the lookups; and on the
-   A100 over a third of the hits came from lookups that are not reads, writes, atomics or
-   reductions, which are not explained. The value also exceeded 100 %, which is not explained
-   either: 100.5 % for a 4 MiB fill on the A100 (5.5 µs; same collection as the A100 column:
-   218,205 lookups and 219,269 hits; reads 768 / 589 / 179, writes 196,367 / 198,450 / 0) and
+   What these runs show: write lookups were reported as hits (as many as the write lookups or
+   more), and they are most of the hits (97 % on the H100 NVL, 62 % on the A100), so the ratio is
+   near half or above for a kernel none of whose reads hit; the reads from the fabric between the
+   two L2 partitions are among the lookups; and on the A100 over a third of the hits came from
+   lookups that are not reads, writes, atomics or reductions, which are not explained. The value also exceeded 100 %, which is not explained
+   either: 100.5 % for a 4 MiB fill on the A100 (5.5 µs; another collection with the same 84
+   metrics in 15 passes: 218,205 lookups and 219,269 hits; reads 768 / 589 / 179, writes
+   196,367 / 198,450 / 0) and
    121.3 % for an 8 MiB fill collected without cache control (10.9 µs, A100, 20 metrics in five
    passes, which did not collect the totals; its read lookups were 140 and its read hits 611).
    The Profiling Guide (Range and Precision) says "Out-of-range metrics often occur when the

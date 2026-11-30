@@ -4,8 +4,10 @@ A capture of `test/gpu/cache_probe.jl` on an H100 NVL (compute capability 9.0, c
 `sm_90a`) with Nsight Compute 2026.1.0, CUDA.jl 6.5.1 and Julia 1.13.4: all seven of its kernels,
 one launch each inside `hw_counter_window`, collected with `set = (:traffic, :caches)`,
 `profile_from_start = false` and the defaults otherwise (kernel replay, `cache_control = :all`),
-five replay passes per launch. `nvidia-smi` listed no other compute process on the device just
-before and just after the collection; that does not establish that none ran during it.
+five replay passes per launch. Before the collection the device showed no utilization and at
+most 100 MiB of memory in use in three samples a second apart, and no Nsight Compute process ran
+on the host; after it, `nvidia-smi` listed no compute process on the device. Neither establishes
+that nothing else used the device during the collection.
 
 ```julia
 cmd = hw_counter_command(NsightCompute(), `julia --project=test/gpu test/gpu/cache_probe.jl`;

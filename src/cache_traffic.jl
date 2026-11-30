@@ -173,7 +173,8 @@ NVL, sm_90) and 2026.3.1 (H100 PCIe, sm_90, and A100 PCIe, sm_80):
 - `checks.loads ≤ 0`: L2 reads at most requested loads minus L1 hits. Equal on the A100 in
   every launch measured; on both H100 cards lower where many SMs read the same sectors at once,
   which fits the L2 Request Coalescer: the deficit was close to its counter of merged read
-  sectors, collected in other passes, which does not establish the cause. `missing` when the kernel executed texture, surface or `LDGSTS` loads:
+  sectors, collected in other passes, which does not establish the cause. A private-array
+  kernel was a few sectors lower there too (1 and 3), which is not explained. `missing` when the kernel executed texture, surface or `LDGSTS` loads:
   the L1 hit counters count LSU loads, the L2 count everything from the L1TEX unit, and the
   static classifier files those loads under global loads;
 - `checks.stores ≤ 0`: L2 writes at most requested stores; lower where two requests wrote
