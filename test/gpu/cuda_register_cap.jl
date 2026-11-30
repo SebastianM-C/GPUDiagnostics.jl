@@ -36,7 +36,7 @@ end
     @test mixes[1].memory.local_store == 0
     @test mixes[2].memory.spill_store > 0 && mixes[2].memory.spill_store == mixes[2].memory.local_store
     @test mixes[2].hot_loop.memory.spill_load > 0
-    # the tags are the allocator's own account: their bytes are what ptxas reports, function by function
+    # the tags are the allocator's own account: their bytes are what ptxas reports, summed over the kernel's functions
     ptxas_spills(r, op) = sum(r.isa[string(part, "spill_", op, "_bytes")] for part in ("", "callee_", "exception_helper_"))
     @test mixes[2].memory.spill_store_bytes == ptxas_spills(capped, "store")
     @test mixes[2].memory.spill_load_bytes == ptxas_spills(capped, "load")
@@ -83,5 +83,6 @@ end
     # the listing names the callee too (Julia numbers it per compilation, so compare the stem)
     in_callee = filter(a -> startswith(a.function_name, "julia_gpudiag_spilling_callee"), m.accesses)
     @test sum(a.bytes for a in in_callee if a.spill && a.op === :store; init = 0) == r.isa["callee_spill_store_bytes"]
+    @test sum(a.bytes for a in in_callee if a.spill && a.op === :load; init = 0) == r.isa["callee_spill_load_bytes"]
     @test !any(a -> is_exception_helper(a.function_name), in_callee)
 end

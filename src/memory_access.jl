@@ -28,12 +28,16 @@ Address spaces of the memory breakdown of [`instruction_mix`](@ref) (`:global`, 
 `:local`, `:shared`):
 
 - `global` — device memory through a global-space instruction (SASS `LDG`/`STG`/`ATOMG`/`REDG`,
-  `LDGSTS`, texture and surface ops; AMD `global_*`, and `buffer_*` that is not scratch);
+  `LDGSTS`, texture and surface ops; AMD `global_*`, `image_*`, `tbuffer_*`, and `buffer_*` that
+  is not scratch);
 - `generic` — a generic (flat) address resolved at run time (SASS `LD`/`ST`/`ATOM`/`RED`/`CAS`,
   which the SASS documentation describes as generic-memory operations; AMD `flat_*`);
 - `local` — thread-private memory: NVIDIA local memory (`LDL`/`STL`), AMD scratch (`scratch_*`,
-  and `buffer_*` through the scratch descriptor on targets without architected flat scratch:
-  gfx90a, gfx10). Stored in device memory and cached like global data;
+  and `buffer_*` through the scratch descriptor on targets without architected flat scratch,
+  such as gfx90a). A `buffer_*` access is taken for scratch by its registers (the private segment
+  descriptor `s[0:3]`, or the frame or stack pointer as offset): right for kernels compiled from
+  Julia, which use no raw buffer intrinsics, and wrong for a hand-written buffer load through
+  `s[0:3]`. Local memory is stored in device memory and goes through the same caches as global data;
 - `shared` — shared memory / LDS (SASS `LDS`/`STS`/`ATOMS`/`LDSM`/`STSM`; AMD `ds_*` except the
   cross-lane `ds_swizzle`/`ds_permute`/`ds_bpermute`, which move no LDS data).
 """
@@ -46,21 +50,21 @@ Keys of a memory breakdown (`InstructionMix.memory`, `MixLoop.memory`): static i
 `<space>_load`, `<space>_store`, `<space>_atomic` per [`MEMORY_SPACES`](@ref) (no `local_atomic`:
 an atomic on private memory counts as `local_store`), `spill_load` / `spill_store` — the subset
 of `local_load` / `local_store` the register allocator tagged as spills — and the per-lane bytes
-of each load and store class (`<class>_bytes`: access width × instructions, i.e. what one pass
-through the code moves per thread).
+of each load and store class (`<class>_bytes`: access width × instructions, a static size of the
+code: how much one thread moves depends on which instructions run and how often).
 
-`local_load` includes `spill_load`, as Nsight Compute's local-memory counters include spills, so
-`local_load - spill_load` is the part the allocator did not tag. It is private arrays and the
-call-ABI stack in ordinary kernels. Two things it is not:
+`local_load` includes `spill_load`, so `local_load - spill_load` is the part the allocator did
+not tag. It is private arrays and the call-ABI stack in ordinary kernels, with these limits:
 
-- it leaves out the `generic_*` accesses of a device function that received a private aggregate
-  by address: the instruction does not name the space, the access is local when it runs, and
-  Nsight Compute counts it as local (per instruction through `memory_type`, and in its local
-  load and store counters, which resolve a generic access to where it went);
-- in a very large function ptxas can keep values in stack slots without tagging the accesses
-  (seen for a generated straight-line function of 64 unknowns: 32 to 40 registers used, a 25 to
-  30 kB frame, half of the executed local accesses untagged with no array or call behind them),
-  and Nsight Compute's spill counter does not count those either.
+- `spill_*` is zero when the listing carries no tag, which a kernel without spills and a
+  disassembler that prints no annotations have in common. On NVIDIA, compare with the spill
+  bytes of `ptxas --verbose` in [`kernel_resources`](@ref);
+- only local spills are counted here. A kernel built with shared-memory spilling has tagged
+  `LDS` / `STS`: those accesses have `spill = true` and stay in `shared_*`;
+- the `generic_*` accesses of a device function that received a private aggregate by address
+  are left out: the instruction does not name the space, and the access is local when it runs;
+- in a very large function the allocator can keep values in stack slots without tagging the
+  accesses, so the untagged part is then not only arrays and call stack.
 
 Counts are static: code, not execution. A share of static instructions is not a share of
 executed ones (cold exception paths dilute it, loops concentrate it): read the hot loop's
@@ -91,9 +95,10 @@ information for it), and where it sits in the listing:
 
 - `offset` — the instruction's byte offset from the start of the kernel's code, as nvdisasm
   prints it (`/*0790*/`). A kernel and the device functions assembled out of line with it share
-  one code block, so the offset identifies the instruction: it is the address Nsight Compute
-  reports for a per-instruction metric minus the address of the kernel's first instruction.
-  `missing` for AMD, whose listing is assembly text without addresses;
+  one code section, so within a kernel the offset identifies the instruction (the listing of
+  a module with several kernels would restart it per kernel; the package compiles one kernel
+  per module). It is the address a profiler reports for the instruction minus the address of
+  the kernel's first one. `missing` for AMD, whose listing is assembly text without addresses;
 - `function_name` — the function of the listing the instruction belongs to: the kernel's entry
   function, or a device function that was not inlined (`gpu_report_exception`, a `julia_…`
   callee), named as `ptxas --verbose` and the LLVM IR name it. Julia numbers a callee per
@@ -166,7 +171,12 @@ const _SASS_SPACE = Dict(
 # Per-lane width of a SASS memory opcode from its modifiers: `.64`, `.128`, `.U8`/`.S8`,
 # `.U16`/`.S16`, a 64-bit atomic type; 32 bits otherwise.
 function _sass_width(op::AbstractString)
-    for t in Iterators.drop(split(op, '.'), 1)
+    toks = split(op, '.')
+    if toks[1] in ("LDSM", "STSM")   # ldmatrix / stmatrix: one 32-bit register per thread and matrix, `.M88.4` = 4 matrices
+        n = tryparse(Int, toks[end])
+        return 4 * (n in (2, 4) ? n : 1)
+    end
+    for t in Iterators.drop(toks, 1)
         t == "128" && return 16
         t in ("64", "F64", "U64", "S64") && return 8
         t in ("U16", "S16") && return 2
@@ -193,7 +203,7 @@ const _AMD_SPILL_TAG = r";\s*\d+-byte (?:Folded )?(?:Spill|Reload)"
 const _AMD_SCRATCH_BUFFER = r"s\[\d+:\d+\],\s*s3[23]\b|s\[0:3\]"
 const _AMD_WIDTHS = Dict("dwordx4" => 16, "b128" => 16, "dwordx3" => 12, "b96" => 12, "dwordx2" => 8, "b64" => 8,
     "x2" => 8, "f64" => 8, "u64" => 8, "i64" => 8, "dword" => 4, "b32" => 4, "f32" => 4, "u32" => 4, "i32" => 4,
-    "ushort" => 2, "sshort" => 2, "short" => 2, "u16" => 2, "i16" => 2, "b16" => 2, "d16" => 2, "f16" => 2,
+    "ushort" => 2, "sshort" => 2, "short" => 2, "u16" => 2, "i16" => 2, "b16" => 2, "f16" => 2,   # not `d16`: that names the destination half
     "ubyte" => 1, "sbyte" => 1, "byte" => 1, "u8" => 1, "i8" => 1, "b8" => 1)
 
 function _amd_width(op::AbstractString)
@@ -213,7 +223,7 @@ function _amd_access(op::AbstractString, rest::AbstractString, stack)
         :local
     elseif startswith(op, "buffer_")
         spill || occursin(_AMD_SCRATCH_BUFFER, operands) ? :local : :global
-    elseif startswith(op, "global_")
+    elseif startswith(op, "global_") || startswith(op, "image_") || startswith(op, "tbuffer_")
         :global
     elseif startswith(op, "flat_")
         :generic
@@ -225,7 +235,7 @@ function _amd_access(op::AbstractString, rest::AbstractString, stack)
     end
     kind = if occursin("atomic", op)
         :atomic
-    elseif occursin(r"_(load|read)", op)
+    elseif occursin(r"_(load|read|sample|gather)", op)
         :load
     elseif occursin(r"_(store|write)", op)
         :store
@@ -267,7 +277,8 @@ _library_file(f::AbstractString) = dirname(f) in ("", ".") || f in ("none", "jul
 
 The default source site of [`memory_sites`](@ref) and [`IRAlloca`](@ref) reports: the innermost
 frame of `stack` that is not in Julia's own sources, its standard library or a package
-installed under a depot's `packages/` directory (a `dev`ed package counts as user code), so a
+installed under a depot's `packages/` directory (a `dev`ed package counts as user code; the test
+is the path alone, so any `…/packages/…` or `…/stdlib/…` directory counts as installed), so a
 tuple read inlined from `Base.getindex` is attributed to the line that indexes the tuple, and
 a `ForwardDiff` multiply to the line that multiplies. Falls back to the outermost frame (the
 kernel itself) and returns `nothing` for an empty stack. Pass `first` (innermost frame) or `last`
@@ -287,11 +298,12 @@ const _RUNTIME_EXCEPTION_HELPERS = ("gpu_signal_exception", "gpu_report_exceptio
 """
     is_exception_helper(function_name) -> Bool
 
-Whether a function of a kernel's code is on its exception path and never runs in a correct
-kernel: one of the runtime's exception methods (`gpu_report_exception`, `gpu_signal_exception`,
-`gpu_report_exception_name`, `gpu_report_exception_frame`, `gpu_report_oom`) or a Julia function
-compiled out of line whose name starts with `throw_` (`julia_throw_boundserror_1537`). The
-second part goes by the name alone. Use it on [`MemoryAccess`](@ref)`.function_name`, or negated
+Whether a function of a kernel's code is on its exception path, judged by its name: one of the
+runtime's exception methods (`gpu_report_exception`, `gpu_signal_exception`,
+`gpu_report_exception_name`, `gpu_report_exception_frame`, `gpu_report_oom`, which never run in
+a correct kernel) or a Julia function compiled out of line whose name starts with `throw_`
+(`julia_throw_boundserror_1537`). The second part is a naming convention, not a guarantee: a
+function of yours called `throw_…` matches too. Use it on [`MemoryAccess`](@ref)`.function_name`, or negated
 as the `functions` filter of [`memory_sites`](@ref).
 """
 is_exception_helper(name::AbstractString) = name in _RUNTIME_EXCEPTION_HELPERS || occursin(r"^julia_+throw_", name)
@@ -308,9 +320,9 @@ source site: `frame(access.stack)` (default [`user_frame`](@ref)). One row per s
 vector of named tuples (a Tables.jl table), ordered by hot-loop accesses, then by accesses:
 
 - `site` (`"file:line"`, `"(no line info)"` for instructions without a line), `file`, `line`;
-- `accesses`, `loads`, `stores`, `atomics`, `spills` (the tagged subset of the local
-  accesses), `bytes` (per-lane bytes of the loads and stores), `hot_loop` (accesses inside the
-  hot loop) — static instruction counts;
+- `accesses`, `loads`, `stores`, `atomics`, `spills` (the accesses the register allocator
+  tagged), `bytes` (access width × instructions of the loads and stores), `hot_loop` (accesses
+  inside the hot loop) — static instruction counts;
 - `spaces` and `opcodes` of the site's instructions, and `stack`, the full source stack of its
   first instruction.
 
@@ -319,8 +331,12 @@ answers "which lines put data in local memory, and is it spills or a private arr
 whose accesses are all spills is where the register allocator ran out (the line names the use
 of a spilled value, which is near, not at, the cause); a site without spills is a private
 array or stack slot, and [`IRAlloca`](@ref) in `kernel_ir_mix(…).allocas` says which one and why.
-When an alloca `escapes` to a device function, pass `spaces = (:local, :generic)`: that
-function reads it through generic accesses, which are local traffic too.
+When an alloca `escapes` to a device function, that function reads it through generic accesses,
+which are local traffic too. `spaces = (:local, :generic)` lists the generic accesses next to
+the local ones; it does not tell which of them go to the escaped array.
+
+`frame` is called on the stacks that have frames; an access without line information is always
+the `(no line info)` row.
 
 `functions` is a predicate on the name of the function an instruction is in
 (`MemoryAccess.function_name`); the default keeps every function, so the rows add up to the
@@ -337,7 +353,7 @@ function memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop::Boo
         a.space in spaces || continue
         hot_loop && !a.hot_loop && continue
         functions(a.function_name) || continue
-        f = frame(a.stack)
+        f = isempty(a.stack) ? nothing : frame(a.stack)
         k = _site_string(f)
         haskey(groups, k) || (push!(order, k); groups[k] = MemoryAccess[]; frames[k] = f)
         push!(groups[k], a)
@@ -368,16 +384,18 @@ A thread-private allocation left in the optimized LLVM IR (listed in `IRMix.allo
   `bytes` (its allocation size; `missing` for a run-time element count), `addrspace`;
 - `loads`, `stores`, `atomics`, `memcpys` (memcpy/memmove/memset on it) — static counts of the
   accesses reached through its address (GEPs, casts, phis and selects followed);
-- `dynamic_loads`, `dynamic_stores` — the subset through an address that is not a compile-time
-  constant offset (a GEP with a run-time index, a pointer phi or select);
-- `escapes` — where the address leaves the function's view: called functions (`vprintf` for
-  an exception message, a device function that was not inlined), `"store"` (the address itself
-  is stored), `"ptrtoint"`;
+- `dynamic_loads`, `dynamic_stores` — the subset through an address the walk cannot reduce to a
+  constant offset (a GEP with a run-time index, a phi or select between different pointers);
+- `escapes` — where the address is handed on: called functions (`vprintf` for an exception
+  message, a device function that was not inlined; whether the callee keeps the address is not
+  examined), `"store"` / `"atomicrmw"` / `"cmpxchg"` (the address itself is written to memory),
+  `"ptrtoint"`;
 - `reasons` — why it is in memory, from the above: `:dynamic_index` (some access uses a run-time
   index: registers have no addresses, so the array must live in addressable memory),
   `:escapes` (its address is passed on), `:memcpy` (copied as a block); empty when every access
   has a constant offset (an aggregate too large for SROA, or type-punned);
-- `sites` — every access as `(; op, dynamic, stack)` with its source stack, innermost first.
+- `sites` — every access as `(; op, dynamic, stack)` with its source stack, innermost first;
+  `op` is `:load`, `:store`, `:atomic`, `:memcpy` or `:call` (the address passed to a function).
 
 The backend can still promote an alloca the IR keeps (AMDGPU's PromoteAlloca turns small
 arrays into vector registers or LDS — see `shared_mem_bytes` in [`KernelResources`](@ref);
@@ -455,7 +473,10 @@ function _ir_allocas(L::Module, mod)
             loads = stores = atomics = memcpys = dyn_loads = dyn_stores = 0
             escapes = String[]
             sites = NamedTuple{(:op, :dynamic, :stack), Tuple{Symbol, Bool, Vector{SourceFrame}}}[]
-            seen = Set{UInt}()
+            seen = Set{UInt}()                       # pointers derived from the alloca
+            visited = Set{Tuple{UInt, UInt}}()       # (user, pointer): a user is examined once per pointer, whatever its operand count
+            counted = Set{UInt}()                    # block operations, once per call (source and destination may both derive from the alloca)
+            site(op, dynamic, u) = push!(sites, (; op, dynamic, stack = _ir_stack(L, u)))
             work = Tuple{Any, Bool}[(inst, false)]
             while !isempty(work)
                 v, dynamic = pop!(work)
@@ -465,28 +486,36 @@ function _ir_allocas(L::Module, mod)
                 for use in L.uses(v)
                     u = L.user(use)
                     u isa L.Instruction || continue
+                    ukey = UInt(_ref(u))
+                    (ukey, key) in visited && continue
+                    push!(visited, (ukey, key))
                     op = L.opcode(u)
                     ops = L.operands(u)
+                    is(i) = _ref(ops[i]) == _ref(v)
                     if op == API.LLVMGetElementPtr
                         constant = all(x -> x isa L.ConstantInt, Iterators.drop(ops, 1))
                         push!(work, (u, dynamic || !constant))
                     elseif op in (API.LLVMBitCast, API.LLVMAddrSpaceCast)
                         push!(work, (u, dynamic))
-                    elseif op in (API.LLVMPHI, API.LLVMSelect)
-                        push!(work, (u, true))
+                    elseif op == API.LLVMPHI                     # every incoming value this pointer: still a known offset
+                        push!(work, (u, dynamic || !all(is, eachindex(ops))))
+                    elseif op == API.LLVMSelect                  # select <cond>, <a>, <b>
+                        push!(work, (u, dynamic || !(is(2) && is(3))))
                     elseif op == API.LLVMLoad
                         loads += 1; dyn_loads += dynamic
-                        push!(sites, (; op = :load, dynamic, stack = _ir_stack(L, u)))
-                    elseif op == API.LLVMStore
-                        if _ref(ops[2]) == _ref(v)          # store <value>, ptr <v>
+                        site(:load, dynamic, u)
+                    elseif op == API.LLVMStore                   # store <value>, ptr <address>
+                        if is(2)
                             stores += 1; dyn_stores += dynamic
-                            push!(sites, (; op = :store, dynamic, stack = _ir_stack(L, u)))
-                        else                                 # the address itself is stored
-                            push!(escapes, "store")
+                            site(:store, dynamic, u)
                         end
-                    elseif op == API.LLVMAtomicRMW || op == API.LLVMAtomicCmpXchg
-                        atomics += 1
-                        push!(sites, (; op = :atomic, dynamic, stack = _ir_stack(L, u)))
+                        is(1) && push!(escapes, "store")         # the address itself is stored
+                    elseif op == API.LLVMAtomicRMW || op == API.LLVMAtomicCmpXchg   # the address is the first operand
+                        if is(1)
+                            atomics += 1
+                            site(:atomic, dynamic, u)
+                        end
+                        any(is, 2:length(ops)) && push!(escapes, op == API.LLVMAtomicRMW ? "atomicrmw" : "cmpxchg")
                     elseif op == API.LLVMCall
                         callee = L.called_operand(u)
                         name = callee isa L.Function ? L.name(callee) : "(indirect call)"
@@ -494,10 +523,13 @@ function _ir_allocas(L::Module, mod)
                                 startswith(name, "llvm.dbg.") || startswith(name, "llvm.invariant.")
                             continue
                         elseif any(p -> startswith(name, p), memops)
+                            ukey in counted && continue
+                            push!(counted, ukey)
                             memcpys += 1
-                            push!(sites, (; op = :memcpy, dynamic, stack = _ir_stack(L, u)))
+                            site(:memcpy, dynamic, u)
                         else
                             push!(escapes, name)
+                            site(:call, dynamic, u)
                         end
                     elseif op == API.LLVMPtrToInt
                         push!(escapes, "ptrtoint")

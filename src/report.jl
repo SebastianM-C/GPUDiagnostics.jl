@@ -106,10 +106,13 @@ function diagnostics_dict(m::IRMix; prefix::AbstractString = "")
     for c in IR_CLASSES
         _put!(d, prefix, c, m.counts[c])
     end
-    _put!(d, prefix, :allocas, length(m.allocas))
-    _put!(d, prefix, :alloca_bytes, sum(a -> coalesce(a.bytes, 0), m.allocas; init = 0))
-    _put!(d, prefix, :allocas_dynamic_index, count(a -> :dynamic_index in a.reasons, m.allocas))
-    _put!(d, prefix, :allocas_escaping, count(a -> :escapes in a.reasons, m.allocas))
+    if !ismissing(m.allocas)     # a backend that does not report allocas: no keys, not zeros
+        _put!(d, prefix, :allocas, length(m.allocas))
+        # an alloca of run-time size has no byte count: the sum is then unknown, not smaller
+        _put!(d, prefix, :alloca_bytes, any(a -> ismissing(a.bytes), m.allocas) ? missing : sum(a -> a.bytes, m.allocas; init = 0))
+        _put!(d, prefix, :allocas_dynamic_index, count(a -> :dynamic_index in a.reasons, m.allocas))
+        _put!(d, prefix, :allocas_escaping, count(a -> :escapes in a.reasons, m.allocas))
+    end
     return d
 end
 function diagnostics_dict(f::FP64IssueFloor; prefix::AbstractString = "")
@@ -265,7 +268,7 @@ Base.show(io::IO, m::IRMix) = print(io, "IRMix(", m.target, ": ", m.total, " IR 
 function Base.show(io::IO, ::MIME"text/plain", m::IRMix)
     println(io, "IRMix (optimized LLVM IR for ", m.target, "): ", m.total, " ops in ", length(m.functions), " functions, fp64 ", m.fp64)
     _show_counts(io, m.counts, IR_CLASSES)
-    if !isempty(m.allocas)
+    if !ismissing(m.allocas) && !isempty(m.allocas)
         println(io, "allocas left in memory (", length(m.allocas), "):")
         for a in m.allocas[1:min(end, 10)]
             site = _alloca_site(a)
@@ -278,10 +281,11 @@ function Base.show(io::IO, ::MIME"text/plain", m::IRMix)
     end
     return nothing
 end
-# The site to name for an alloca: its first access through a run-time index, else its first access.
+# The site to name for an alloca: its first access through a run-time index, else its first
+# access, else the first call its address is passed to.
 function _alloca_site(a::IRAlloca)
     isempty(a.sites) && return nothing
-    i = something(findfirst(s -> s.dynamic, a.sites), 1)
+    i = something(findfirst(s -> s.dynamic && s.op !== :call, a.sites), findfirst(s -> s.op !== :call, a.sites), 1)
     return user_frame(a.sites[i].stack)
 end
 function Base.show(io::IO, f::FP64IssueFloor)

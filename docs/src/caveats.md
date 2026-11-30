@@ -57,21 +57,16 @@ declared — because the reservation is what caps resident blocks per CU.
 ## Local memory is more than register spills
 
 On NVIDIA, a device function that was not inlined takes and returns aggregates through local
-memory, and a private array indexed at run time lives there too. Every figure named after local
-memory counts all of it: the driver's `local_mem_bytes`, Nsight Compute's local-memory tables and
-its local load and store counters (`sass__inst_executed_local_*`,
-`smsp__sass_inst_executed_op_local_*`, which include the generic `LD` / `ST` that go to local
-memory). Reading any of them as spilling overstates the spills.
+memory, and a private array indexed at run time lives there too. Figures named after local
+memory count all of it: the driver's `local_mem_bytes`, and a profiler's local-memory tables
+and local load and store counters. Reading any of them as spilling overstates the spills.
 
-Three things do separate them: `ptxas --verbose` (`stack_frame_bytes` against
+`ptxas --verbose` separates the two per function (`stack_frame_bytes` against
 `spill_store_bytes` in `kernel_resources` for the kernel's entry function, `callee_spill_*_bytes`
-for the functions that were not inlined), the allocator's
-tags in the listing (`memory.spill_*` in `kernel_instruction_mix`, every function), and Nsight
-Compute's `sass__inst_executed_register_spilling`. On sm_90 with Nsight Compute 2026.1.0 that
-counter equalled the executed count on the tagged instructions in every kernel checked, and
-read 0 for a kernel whose only local traffic was an aggregate passed to a function that was not
-inlined. `CUDABackend(always_inline = true)` removes the out-of-line functions altogether (a
-2.48× win on one production kernel).
+for the functions that were not inlined), and so do the allocator's tags in the listing
+(`memory.spill_*` in `kernel_instruction_mix`, every function).
+`CUDABackend(always_inline = true)` inlines the device functions that are not declared
+`@noinline` (a 2.48× win on one production kernel).
 
 ## The AMD ISA dump regenerates with default compile options
 

@@ -49,11 +49,13 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
 - **Local memory is not the same as spills.** `local_mem_bytes` / `scratch_bytes` from `kernel_resources` covers spills
   AND private arrays / call-ABI stack. ptxas's `spill_store_bytes` vs `stack_frame_bytes` (NVIDIA)
   and `mix.memory.spill_*` vs `local_*` (both vendors; spills are the compiler-tagged subset) tell
-  them apart. Measured on dual-number kernels, most of the local traffic was private arrays, not spills.
+  them apart. On dual-number kernels most of the measured local traffic was not spills.
   ptxas's `spill_*_bytes` are the entry function's; `callee_spill_*_bytes` and
   `exception_helper_spill_*_bytes` cover the functions that were not inlined, and the three add up to
-  the mix's tagged bytes. When an alloca `escapes` to a device function, that function's `generic_*`
-  accesses are local traffic too (`memory_sites(m; spaces = (:local, :generic))`);
+  the mix's tagged bytes for the same compilation. Zero `spill_*` with non-zero ptxas spill bytes
+  means the listing has no tags, not that there are no spills. When an alloca `escapes` to a device
+  function, that function reads it through `generic_*` accesses, which the `local_*` counts leave
+  out (`spaces = (:local, :generic)` lists them, without saying which go to that array);
   `functions = !is_exception_helper` drops the exception path's code. A static share is not an executed share.
 - **`compute_util` is per-vendor.** NVML = fraction of time any kernel was resident; amdgpu = closer to
   SM busy. Compare within a vendor only. `thread_fill_occupancy` is a static upper bound.

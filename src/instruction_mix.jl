@@ -151,8 +151,8 @@ end
     IRMix
 
 Result of [`kernel_ir_mix`](@ref): `target`, `total`, `fp64`, `counts` (over [`IR_CLASSES`](@ref)),
-`functions` (`Dict` name ⇒ counts) and `allocas` (the [`IRAlloca`](@ref)s left in memory) of the
-optimized LLVM IR of a kernel's job.
+`functions` (`Dict` name ⇒ counts) and `allocas` (the [`IRAlloca`](@ref)s left in memory;
+`missing` when the backend's hook does not report them) of the optimized LLVM IR of a kernel's job.
 """
 struct IRMix
     target::String
@@ -160,7 +160,7 @@ struct IRMix
     fp64::Int
     counts::NamedTuple
     functions::Dict{String, <:NamedTuple}
-    allocas::Vector{IRAlloca}
+    allocas::Union{Missing, Vector{IRAlloca}}
 end
 
 """
@@ -367,7 +367,7 @@ function _parse_amd_isa(text::AbstractString)
         elseif is_label
             finish!()
             label = m[1]
-            _is_function_label(label) && (func = _function_name(label))
+            _is_function_label(label) && (func = _function_name(label); stack = SourceFrame[])
             ir_name = (n = match(_AMD_IR_NAME, line)) === nothing ? nothing : String(n[1])
         elseif (m = match(_AMD_UNLABELLED_BLOCK, line)) !== nothing
             finish!()
@@ -447,7 +447,7 @@ function _parse_sass(text::AbstractString)
         if m !== nothing
             finish!()
             label = m[1]
-            _is_function_label(label) && (func = _function_name(label))
+            _is_function_label(label) && (func = _function_name(label); stack = SourceFrame[]; in_group = false)
             continue
         end
         m = match(_SASS_INSTR, line)
@@ -646,7 +646,9 @@ prints it) or `:nvidia` (SASS as `nvdisasm --print-code` prints it). Fields:
   (the listing carries none, so the check cannot be made);
 - `memory` — the memory instructions by address space, direction and spill tag, over
   [`MEMORY_CLASSES`](@ref) (`hot_loop.memory` and every loop's `memory` for the loops): the
-  same instructions as the `mem_*` / `lds` classes, split by where the data lives. `local_*` is
+  data-moving instructions of the `mem_*` and `lds` classes, split by where the data lives
+  (not the scalar and constant loads of `smem`, the cross-lane `ds_*` permutes, ptxas's
+  `@!PT LDS` padding or cache maintenance). `local_*` is
   NVIDIA local memory / AMD scratch, and its `spill_*` subset is what the register allocator
   tagged (nvdisasm's `(*"SpillRefill"*)`, the AMDGPU printer's `; N-byte Folded Spill/Reload`).
   The untagged rest, `local_load - spill_load`, is private arrays, call-ABI stack slots and
@@ -950,7 +952,7 @@ function kernel_ir_mix(backend::KA.Backend, ck::CompiledKernel; target = nothing
     _require(backend, :ir_mix, :kernel_ir_mix)
     r = backend_kernel_ir_counts(backend, ck, target === nothing ? nothing : String(target))
     counts = reduce(_add_ir, values(r.functions); init = _zero_ir())
-    allocas = haskey(r, :allocas) ? r.allocas : IRAlloca[]   # a backend predating the alloca list
+    allocas = haskey(r, :allocas) ? r.allocas : missing   # a backend predating the alloca list: unknown, not none
     return IRMix(String(r.isa), sum(counts), sum(counts[c] for c in IR_FP64_CLASSES), counts, r.functions, allocas)
 end
 """    backend_kernel_ir_counts(backend, ck::CompiledKernel, target) -> (; functions, isa, allocas)

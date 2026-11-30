@@ -450,14 +450,35 @@ end
         ptxas info    : Function properties for julia_spilling_callee_2703
             64 bytes stack frame, 336 bytes spill stores, 344 bytes spill loads
         ptxas info    : Function properties for gpu_report_exception
-            16 bytes stack frame, 24 bytes spill stores, 32 bytes spill loads
+            96 bytes stack frame, 24 bytes spill stores, 32 bytes spill loads
         ptxas info    : Function properties for julia_throw_boundserror_1537
             0 bytes stack frame, 4 bytes spill stores, 0 bytes spill loads
         """)
         @test (pc["stack_frame_bytes"], pc["spill_store_bytes"], pc["spill_load_bytes"]) == (184, 8, 8)   # the entry function's, as before
         @test (pc["callee_spill_store_bytes"], pc["callee_spill_load_bytes"]) == (336, 344)
         @test (pc["exception_helper_spill_store_bytes"], pc["exception_helper_spill_load_bytes"]) == (28, 32)
-        @test pc["callee_stack_frame_bytes_max"] == 64
+        @test pc["callee_stack_frame_bytes_max"] == 64       # among the device functions: the helper's 96 B frame is not one
+        # a second entry in the log is another kernel: only the first one's figures are read
+        two = _parse_ptxas_verbose("""
+        ptxas info    : Compiling entry function 'b' for 'sm_89'
+        ptxas info    : Function properties for b
+            16 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+        ptxas info    : Used 4 registers, used 0 barriers
+        ptxas info    : Compiling entry function 'a' for 'sm_89'
+        ptxas info    : Function properties for a
+            32 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+        ptxas info    : Used 8 registers, used 0 barriers
+        """)
+        @test (two["stack_frame_bytes"], two["ptxas_registers"], two["callee_spill_store_bytes"]) == (16, 4, 0) && !haskey(two, "ptxas_functions")
+        # a function named without its figures (a log cut short): no callee totals, not zeros
+        cut = _parse_ptxas_verbose("""
+        ptxas info    : Compiling entry function 'k' for 'sm_89'
+        ptxas info    : Function properties for k
+            0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+        ptxas info    : Used 8 registers, used 0 barriers
+        ptxas info    : Function properties for callee
+        """)
+        @test cut["ptxas_functions"] == ["callee"] && cut["spill_store_bytes"] == 0 && !haskey(cut, "callee_spill_store_bytes")
         @test isempty(_parse_ptxas_verbose("ptxas fatal   : Unresolved extern function\n"))
         # CUDA 13 ptxas may leave the cumulative stack off the register line
         p0 = _parse_ptxas_verbose("ptxas info    : Compiling entry function '_Z1k' for 'sm_120a'\nptxas info    : Function properties for _Z1k\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 10 registers, used 0 barriers\n")
@@ -835,6 +856,9 @@ end
         @test ma.counts.atomic_fallback == 7          # shared path: ds_cmpst, s_branch; private path: load, waitcnt, cndmask, store, s_branch
         @test ma.counts.mem_load == 0 && ma.counts.mem_store == 1 && ma.counts.lds == 0   # the fallback paths' traffic is not memory traffic
         @test ma.counts.mem_atomic == 1                # the real (global) path still counts
+        # the memory breakdown leaves the same blocks out: no scratch, no LDS, the generic atomic and the store remain
+        @test ma.memory.local_load == 0 && ma.memory.local_store == 0 && ma.memory.shared_atomic == 0
+        @test [(a.space, a.op) for a in ma.accesses] == [(:generic, :atomic), (:global, :store)]
         @test ma.total == 16 && sum(ma.counts) == ma.total
         blocks = GPUDiagnostics._parse_amd_isa(amd_atomic)
         @test [b.ir_name for b in blocks] == [nothing, "atomicrmw.shared12", "atomicrmw.check.private", "atomicrmw.private527", "atomicrmw.global", "atomicrmw.phi529"]
@@ -950,6 +974,23 @@ end
         @test !sass.line_info && first(memory_sites(sass)).site == "(no line info)"
         @test sass.memory.spill_store == 1 && sass.memory.local_store == 1 && sass.memory.local_load == 1
         @test [a.offset for a in sass.accesses] == [0x00, 0x10, 0x20, 0x30, 0x40, 0x50]
+        # a frame selector is only called on stacks that have frames
+        @test first(memory_sites(sass; frame = first)).site == "(no line info)" && first(memory_sites(sass; frame = last)).site == "(no line info)"
+        # widths: the `d16` suffix names the destination half, an ldmatrix moves one register per matrix
+        @test GPUDiagnostics._amd_width("global_load_ubyte_d16") == 1 && GPUDiagnostics._amd_width("global_load_short_d16_hi") == 2
+        @test GPUDiagnostics._sass_width("LDSM.16.M88.4") == 16 && GPUDiagnostics._sass_width("LDSM.16.M88") == 4
+        # image and typed-buffer accesses are device memory
+        img = GPUDiagnostics._amd_access("image_load", " v[0:3], v[4:5], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D", SourceFrame[])
+        tbuf = GPUDiagnostics._amd_access("tbuffer_store_format_xyzw", " v[0:3], v4, s[0:3], 0 format:[BUF_FMT_32_FLOAT] idxen", SourceFrame[])
+        @test (img.space, img.op) == (:global, :load) && (tbuf.space, tbuf.op) == (:global, :store)
+        # a spill to shared memory keeps its tag and its space; `memory.spill_*` are the local ones
+        sh = instruction_mix("""
+        /*0000*/ STS [R0], R4 (*"SpillRefill"*);
+        /*0010*/ LDS R4, [R0] (*"SpillRefill"*);
+        /*0020*/ EXIT ;
+        """, :nvidia)
+        @test all(a -> a.spill && a.space === :shared, sh.accesses) && sh.memory.spill_store == 0 && sh.memory.shared_store == 1
+        @test only(memory_sites(sh; spaces = (:shared,))).spills == 2
         @test all(a -> ismissing(a.offset) && a.function_name == "k", amd.accesses)
         # a callee assembled out of line: its own label inside the kernel's code block, offsets running on
         two = instruction_mix(raw"""
@@ -966,6 +1007,17 @@ end
         """, :nvidia)
         @test [(a.function_name, a.offset, a.space) for a in two.accesses] ==
             [("_Z1kv", 0x00, :local), ("julia_callee_12", 0x30, :generic), ("julia_callee_12", 0x40, :local)]
+        # a source line does not carry over into the next function
+        leak = instruction_mix(raw"""
+        _Z1av:
+        	//## File "/b.jl", line 42
+        /*0000*/ STL [R1], R8 ;
+        /*0010*/ EXIT ;
+        $_Z1av$other:
+        /*0020*/ STL [R1], R9 ;
+        /*0030*/ RET.REL.NODEC R20 `(_Z1av) ;
+        """, :nvidia)
+        @test leak.accesses[1].stack == [(file = "/b.jl", line = 42)] && isempty(leak.accesses[2].stack)
 
         # line tables: nvdisasm's inlining chain and the AMDGPU printer's `.loc` comments, innermost first
         lined = instruction_mix("""
@@ -1002,15 +1054,34 @@ end
         allocas(f) = LLVM.Context() do ctx
             GPUDiagnostics._ir_allocas(LLVM, parse(LLVM.Module, fx(f)))
         end
-        nv = allocas("private_sm89.ll")
-        t = nv[1]
-        @test t.name == "new::Tuple" && t.type == "[16 x float]" && t.bytes == 64 && t.addrspace == 0
-        @test t.reasons == [:dynamic_index] && t.dynamic_loads == t.loads == 5 && t.stores == 16 && isempty(t.escapes)
-        @test GPUDiagnostics._alloca_site(t) == (file = "/example/kernels_cuda.jl", line = 28)
-        # the exception path's printf arguments: escape into vprintf, outside the kernel function
-        ex = nv[2:end]
-        @test length(ex) == 3 && all(a -> a.escapes == ["vprintf"] && a.reasons == [:escapes] && a.function_name == "gpu_report_exception", ex)
-        @test all(a -> startswith(a.type, "%printf_args"), ex)
+        # The .ll fixtures are LLVM 20 output (`getelementptr inbounds nuw`), which an older LLVM
+        # cannot parse: there the walker is tested on the hand-written modules below only.
+        ir_fixtures = LLVM.version() >= v"19"
+        ir_fixtures || @info "IR fixtures skipped: they need LLVM 19 or newer to parse" LLVM.version()
+        counts = GPUDiagnostics.IRCounts(ntuple(_ -> 0, length(IR_CLASSES)))
+        if ir_fixtures
+            nv = allocas("private_sm89.ll")
+            t = nv[1]
+            @test t.name == "new::Tuple" && t.type == "[16 x float]" && t.bytes == 64 && t.addrspace == 0
+            @test t.reasons == [:dynamic_index] && t.dynamic_loads == t.loads == 5 && t.stores == 16 && isempty(t.escapes)
+            @test GPUDiagnostics._alloca_site(t) == (file = "/example/kernels_cuda.jl", line = 28)
+            # the exception path's printf arguments: passed to vprintf, outside the kernel function
+            ex = nv[2:end]
+            @test length(ex) == 3 && all(a -> a.escapes == ["vprintf"] && a.reasons == [:escapes] && a.function_name == "gpu_report_exception", ex)
+            @test all(a -> startswith(a.type, "%printf_args"), ex)
+            @test all(a -> [s.op for s in a.sites if s.op === :call] == [:call], ex)      # the call is a site of its own
+            amd = only(allocas("private_gfx942.ll"))
+            @test amd.type == "[64 x float]" && amd.bytes == 256 && amd.addrspace == 5 && amd.reasons == [:dynamic_index]
+            @test GPUDiagnostics._alloca_site(amd) == (file = "/example/kernels_amdgpu.jl", line = 29)
+            # report layer
+            ir = IRMix("sm_89", 0, 0, counts, Dict("k" => counts), nv)
+            d = diagnostics_dict(ir; prefix = "kernel_ir_")
+            @test d["kernel_ir_allocas"] == 4 && d["kernel_ir_alloca_bytes"] == 64 + 8 + 32 + 32
+            @test d["kernel_ir_allocas_dynamic_index"] == 1 && d["kernel_ir_allocas_escaping"] == 3
+            txt = sprint(show, MIME"text/plain"(), ir)
+            @test occursin("allocas left in memory (4)", txt) && occursin("new::Tuple", txt) && occursin("→ vprintf", txt)
+            @test occursin("dynamic_index", sprint(show, t))
+        end
         # the walker's other paths on a hand-written module: a literal struct, a memcpy, an address
         # stored to memory, a pointer phi, a constant-offset-only array
         hand = LLVM.Context() do ctx
@@ -1047,18 +1118,46 @@ end
         @test isempty(byname["b"].reasons) && byname["b"].stores == 1 && byname["b"].dynamic_stores == 0   # constant offsets only
         @test byname["e"].escapes == ["store"] && byname["e"].reasons == [:escapes]
         @test all(a -> isempty(a.sites) || all(s -> isempty(s.stack), a.sites), hand)   # no debug info: no stacks
-        amd = only(allocas("private_gfx942.ll"))
-        @test amd.type == "[64 x float]" && amd.bytes == 256 && amd.addrspace == 5 && amd.reasons == [:dynamic_index]
-        @test GPUDiagnostics._alloca_site(amd) == (file = "/example/kernels_amdgpu.jl", line = 29)
-        # report layer
-        counts = GPUDiagnostics.IRCounts(ntuple(_ -> 0, length(IR_CLASSES)))
-        ir = IRMix("sm_89", 0, 0, counts, Dict("k" => counts), nv)
-        d = diagnostics_dict(ir; prefix = "kernel_ir_")
-        @test d["kernel_ir_allocas"] == 4 && d["kernel_ir_alloca_bytes"] == 64 + 8 + 32 + 32
-        @test d["kernel_ir_allocas_dynamic_index"] == 1 && d["kernel_ir_allocas_escaping"] == 3
-        txt = sprint(show, MIME"text/plain"(), ir)
-        @test occursin("allocas left in memory (4)", txt) && occursin("new::Tuple", txt) && occursin("→ vprintf", txt)
-        @test occursin("dynamic_index", sprint(show, t))
+        # operand roles: a block move inside one array is one operation; an address used as the VALUE of a
+        # store or cmpxchg is handed on, not accessed; a select of one pointer is no run-time index; an
+        # alloca whose only use is a call still has a site
+        roles = LLVM.Context() do ctx
+            GPUDiagnostics._ir_allocas(LLVM, parse(LLVM.Module, """
+            declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
+            declare void @reader(ptr)
+            define void @f(i1 %c, ptr %slot) {
+              %a = alloca [8 x i64]
+              %b = alloca [8 x i64]
+              %s = alloca ptr
+              %d = alloca [4 x i64]
+              %e = alloca [4 x i64]
+              %g = getelementptr [8 x i64], ptr %a, i64 0, i64 1
+              call void @llvm.memmove.p0.p0.i64(ptr %g, ptr %a, i64 8, i1 false)
+              %old = cmpxchg ptr %slot, ptr null, ptr %b monotonic monotonic
+              store ptr %s, ptr %s
+              %p = select i1 %c, ptr %d, ptr %d
+              %v = load i64, ptr %p
+              call void @reader(ptr %e)
+              ret void
+            }
+            """))
+        end
+        r = Dict(a.name => a for a in roles)
+        @test r["a"].memcpys == 1 && length(r["a"].sites) == 1 && r["a"].reasons == [:memcpy]
+        @test r["b"].atomics == 0 && r["b"].escapes == ["cmpxchg"] && isempty(r["b"].sites)
+        @test r["s"].stores == 1 && r["s"].escapes == ["store"]
+        @test r["d"].loads == 1 && r["d"].dynamic_loads == 0 && isempty(r["d"].reasons)
+        @test r["e"].escapes == ["reader"] && [x.op for x in r["e"].sites] == [:call]
+        # report layer: unknown is not zero
+        dh = diagnostics_dict(IRMix("sm_89", 0, 0, counts, Dict("k" => counts), hand); prefix = "kernel_ir_")
+        @test dh["kernel_ir_allocas"] == 4 && dh["kernel_ir_alloca_bytes"] == 8 + 16 + 16 + 8
+        @test dh["kernel_ir_allocas_dynamic_index"] == 1 && dh["kernel_ir_allocas_escaping"] == 1
+        none = diagnostics_dict(IRMix("sm_89", 0, 0, counts, Dict("k" => counts), missing); prefix = "kernel_ir_")
+        @test !any(k -> occursin("alloca", k), keys(none))                       # a backend that reports no allocas
+        vla = IRAlloca("k", "v", "float", missing, 0, 0, 0, 0, 0, 0, 0, String[], Symbol[], eltype(fieldtype(IRAlloca, :sites))[])
+        dv = diagnostics_dict(IRMix("sm_89", 0, 0, counts, Dict("k" => counts), [vla]); prefix = "kernel_ir_")
+        @test dv["kernel_ir_allocas"] == 1 && !haskey(dv, "kernel_ir_alloca_bytes")   # a run-time-sized alloca: no byte sum
+        @test occursin("allocas left in memory (4)", sprint(show, MIME"text/plain"(), IRMix("sm_89", 0, 0, counts, Dict("k" => counts), hand)))
     end
 
     @testset "typed IR walker on a stand-in LLVM.jl module" begin
