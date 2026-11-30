@@ -51,12 +51,12 @@ the cap) can only infer. From the bitmasks, on either vendor, `power_throttled_f
 `thermal_throttled_fraction` are the share of busy rows in which a power or a thermal limiter
 was reported.
 
-When these disagree, read them in this order. The clock (`sm_clock_MHz_busy_median` on NVIDIA,
-the shader clock on AMD, against the card's maximum) says whether the card slowed down. The
-throttle bits say whether a limiter was reported. `power_capped_fraction` only says the draw
-was within 5 % of the limit, which a card can hold at its full clock: a high value with the
-clock at its maximum and no throttle bits is a card that draws close to its limit, not one
-that is held back by it.
+When these disagree, start with the clock (`sm_clock_MHz_busy_median` on NVIDIA, the shader
+clock on AMD) against the card's maximum, then the throttle bits, then `power_capped_fraction`.
+The last only says the draw was at or above 95 % of the limit, which a card can hold at its
+full clock, so a high value with the clock at its maximum and no throttle bits is not by itself
+a card held back by its limit. None of the three settles it alone: a median hides throttling in
+a minority of the samples, and a clock below the maximum can be a configured limit.
 
 Two caveats. A W7900 (RDNA3, v1.3) reports the `:temp_hotspot` bit permanently — at 9 W and a
 3 MHz clock with the junction at 38 °C, and unchanged through a 12 s FP32 burn at 81 °C — so on

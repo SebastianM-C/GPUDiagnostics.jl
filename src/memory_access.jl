@@ -326,7 +326,7 @@ const _StaticSiteRow = @NamedTuple{site::String, file::Union{Missing, String}, l
     opcodes::Vector{String}, stack::Vector{SourceFrame}}
 
 """
-    memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop = false, functions = Returns(true)) -> Vector{NamedTuple}
+    memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop = false, functions = Returns(true)) -> Vector{<:NamedTuple}
 
 The memory instructions of a static instruction mix ([`instruction_mix`](@ref) /
 [`kernel_instruction_mix`](@ref)) in `spaces` (any of [`MEMORY_SPACES`](@ref)), grouped by

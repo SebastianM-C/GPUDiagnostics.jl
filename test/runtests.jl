@@ -1005,6 +1005,8 @@ end
         # a buffer access through s[0:3] is scratch only on a target that addresses scratch through a buffer
         through_buffer(target) = only(instruction_mix("\t.amdgcn_target \"amdgcn-amd-amdhsa-unknown-$target\"\nk:\n\tbuffer_load_dword v1, v0, s[0:3], 0 offen\n\ts_endpgm\n", :amd).accesses).space
         @test through_buffer("gfx90a") === :local && through_buffer("gfx942") === :global && through_buffer("gfx1100") === :global
+        @test through_buffer("gfx950:sramecc+") === :global && through_buffer("gfx90a:sramecc+") === :local      # the directive with features, as the gfx950 fixture has it
+        @test startswith(fx("call_gfx950.s"), "\t.amdgcn_target \"amdgcn-amd-amdhsa-unknown-gfx950:sramecc+\"")
         # a `.loc` without the printer's comment still names its file through the `.file` table
         bare = instruction_mix("\t.file 2 \"/src\" \"k.jl\"\nk:\n\t.loc 2 8 2\n\tscratch_load_dword v1, off, s32\n\ts_endpgm\n", :amd)
         @test only(bare.accesses).stack == [(file = "/src/k.jl", line = 8)]
@@ -1064,6 +1066,8 @@ end
         @test isempty(nothing_shared) && GPUDiagnostics.Tables.istable(nothing_shared)
         @test eltype(nothing_shared) === eltype(memory_sites(pr)) && isconcretetype(eltype(nothing_shared))        # the columns of a table with rows
         @test GPUDiagnostics.Tables.schema(nothing_shared).names == fieldnames(eltype(nothing_shared)) && :spills in fieldnames(eltype(nothing_shared))
+        @test fieldtype(eltype(nothing_shared), :line) == Union{Missing, Int} && fieldtype(eltype(nothing_shared), :bytes) == Int &&
+            fieldtype(eltype(nothing_shared), :spaces) == Vector{Symbol} && !(nothing_shared isa Vector{NamedTuple})
         empty!(first(memory_sites(pr)).stack)
         @test !isempty(first(memory_sites(pr)).stack) && pr.line_info
 

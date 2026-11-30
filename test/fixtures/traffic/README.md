@@ -29,7 +29,7 @@ the depot's `packages/` is `/depot/packages`) and runs of spaces shrink to one.
 
 `probe_raw_sm90.csv` is the raw page of the same collection (the CSV `hw_counter_command` writes),
 cut to those three kernels and to the identity columns, the duration, the replay pass count, the
-`:traffic` preset's metrics and the `sass__inst_executed_*` loads and stores the tool derives from them; process, context, stream and device identifiers were replaced by
+`:traffic` preset's numeric metrics (the raw page has no column for the three label metrics `memory_type`, `memory_access_type` and `memory_access_size_type`) and the `sass__inst_executed_*` loads and stores the tool derives from them; process, context, stream and device identifiers were replaced by
 fixed values. The tests hold the per-instruction sums against its kernel-level counters:
 
 | kernel | `smsp__inst_executed.sum` | local loads / stores | global loads / stores | `sass__inst_executed_register_spilling` |

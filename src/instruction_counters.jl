@@ -86,8 +86,10 @@ end
 
 # The source page writes an integer or boolean template argument with its type as a cast
 # (`CartesianIndices<(int)3, …>`), the raw page without (`CartesianIndices<3, …>`). Kernel names are
-# kept in the raw page's spelling, so one name selects the same kernel in the results of both.
-_ncu_plain_name(name::AbstractString) = replace(name, r"\((?:(?:un)?signed )?(?:int|long long|long|short|char|bool)\)(?=-?\d|true\b|false\b)" => "")
+# kept in the raw page's spelling, so one name selects the same kernel in the results of both. Only
+# the two casts seen in captures are dropped, `(int)` and `(bool)` before a literal: another type
+# (`(unsigned int)3`) stays, since the raw page's spelling of it is not known here.
+_ncu_plain_name(name::AbstractString) = replace(name, r"\((?:int|bool)\)(?=-?\d|true\b|false\b)" => "")
 
 # The report of a collection: `<name>.ncu-rep` or, from newer Nsight Compute versions, `<name>.ncu-repz`.
 function _ncu_report(dir::AbstractString, name::AbstractString)
@@ -231,9 +233,10 @@ after it has decided, launch by launch, what each instruction did. `combine = tr
 here instead: the launches with the same name, the same instruction text at every offset and
 no instruction with two different descriptive values become one entry with every numeric
 metric added up. That is a convenience for reading raw counts (executed instructions, sectors,
-samples) of launches loaded at one address; it is wrong for ratios (`derived__*`), a cell is the
-sum of the launches that printed a value, and [`memory_traffic`](@ref) refuses a combined entry,
-which cannot tell in which launch a predicate was false.
+samples); launches are matched on addresses relative to the kernel's first instruction, so the
+address a launch was loaded at does not matter. It is wrong for ratios (`derived__*`), a cell is the
+sum of the launches that printed a value, and [`memory_traffic`](@ref) refuses an entry that
+sums several launches (`launches > 1`), which cannot tell in which launch a predicate was false.
 """
 function hw_counter_instructions(path::AbstractString; combine::Bool = false)
     blocks = _read_source_page(path)

@@ -365,7 +365,7 @@ function _parse_amd_isa(text::AbstractString)
             in_metadata = false; continue
         end
         in_metadata && continue
-        m = match(r"^\s*\.amdgcn_target\s+\"[^\"]*-(gfx\w+)\"", line)
+        m = match(r"^\s*\.amdgcn_target\s+\"[^\"]*-(gfx\w+)(?::[^\"]*)?\"", line)    # "…-gfx950:sramecc+" too
         if m !== nothing     # gfx94x, gfx95x, gfx11 and later address scratch with `scratch_*` only
             buffer_scratch = !occursin(r"^gfx(9[45]|1[1-9])", m[1])
             continue
@@ -776,9 +776,10 @@ disassembly of the kernel — the AMD ISA text of `code_native`, the SASS of CUD
 the control-flow graph and the hot loop's counts. All fields of [`instruction_mix`](@ref),
 plus `name`, `signature`, `target` (the ISA the counted code was compiled for: `gfx1100`,
 `sm_120a`, …), `native` (whether that is the current device's ISA, i.e. whether the counted
-code is the code that ran; the names are compared, so on an H100, whose own target is `sm_90a`,
-`target = "sm_90"` is a cross-compile with `native = false` even where it gives the same
-instructions), and `registers` (the VGPR count read from the AMD listing's
+code is the code that ran. CUDA sets it only when no `target` is passed: any explicit target is
+`native = false`, the device's own included, and `sm_90` on an H100, whose own target is
+`sm_90a`, is another target that can give the same instructions. AMD compares the ISA name
+without its feature suffixes), and `registers` (the VGPR count read from the AMD listing's
 metadata, to cross-check the runtime's attribute; `missing` for SASS, where `nvdisasm` prints
 none — `kernel_resources` has the ptxas figure).
 
