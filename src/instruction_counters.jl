@@ -26,14 +26,15 @@ Nsight Compute's source page. Fields:
 
 - `kernel` — the kernel's name as Nsight Compute prints it (the demangled signature, so two
   specializations of one Julia kernel are two entries);
-- `launches` — the profiled launches of that kernel whose counts are summed here;
+- `launches` — the profiled launches whose counts are summed here: 1 unless the reader was
+  asked to combine launches;
 - `offsets` — the byte offset of every instruction from the kernel's first one, in listing
   order: the key of [`MemoryAccess`](@ref)`.offset`;
 - `instructions` — the SASS text of every instruction (predicate, opcode, operands);
 - `counters` and `values` — the names of the numeric metrics and their values, one row per
   instruction and one column per metric (`missing` where the tool printed none). Values are
-  `Float64`: a count is exact below 2^53. Over several launches a cell is the sum of the
-  launches that printed a value;
+  `Float64`: a count is exact below 2^53. In a combined entry a cell is the sum of the
+  launches that printed a value, so it can be a partial sum;
 - `labels` — the descriptive metrics, whose names end in `_type` (`memory_type`: the address
   space the access had when it ran, `memory_access_type`, `memory_access_size_type`), as strings
   per instruction, empty where the tool printed none.
@@ -74,7 +75,8 @@ GPUDiagnostics does not run it. Output is overwritten by ncu.
 With `name`, the first argument is the directory of a collection made by
 [`hw_counter_command`](@ref) with that `name`, and the report is found there under either
 name Nsight Compute gives it (2026.1.0 wrote `<name>.ncu-rep`, 2026.3.1 writes a compressed
-`<name>.ncu-repz`).
+`<name>.ncu-repz`). A directory that holds both, left by two versions of the tool, gives the
+one written last.
 """
 function hw_counter_source_command(path::AbstractString; name::Union{Nothing, AbstractString} = nothing, output::AbstractString,
         executable::AbstractString = "ncu")
@@ -84,11 +86,9 @@ end
 
 # The report of a collection: `<name>.ncu-rep` or, from newer Nsight Compute versions, `<name>.ncu-repz`.
 function _ncu_report(dir::AbstractString, name::AbstractString)
-    for ext in (".ncu-rep", ".ncu-repz")
-        p = joinpath(dir, name * ext)
-        isfile(p) && return p
-    end
-    throw(ArgumentError("no Nsight Compute report $(name).ncu-rep or $(name).ncu-repz in $dir: did the collection run?"))
+    found = filter(isfile, [joinpath(dir, name * ext) for ext in (".ncu-rep", ".ncu-repz")])
+    isempty(found) && throw(ArgumentError("no Nsight Compute report $(name).ncu-rep or $(name).ncu-repz in $dir: did the collection run?"))
+    return last(sort!(found; by = mtime))     # both: the newer one (a directory reused across versions of the tool)
 end
 
 # `@P0   EXIT`, `LDG.E.CONSTANT R5, desc[UR4][R4.64+0x4]` → predicate, opcode, operands: the text
@@ -129,17 +129,21 @@ function _read_source_page(path::AbstractString)
     for (n, raw) in enumerate(eachline(path))
         line = rstrip(raw, '\r')
         isempty(strip(line)) && continue
-        startswith(line, "==") && continue      # the tool's own messages (`==WARNING== …`) go to the same log file
+        # the tool's own messages go to the same log file: an error means the export is not whole
+        startswith(line, "==ERROR==") && throw(ArgumentError("$(at(n)): Nsight Compute reported an error in the export: $(strip(line))"))
+        startswith(line, "==") && continue
         f = _csv_fields(line)
         if f[1] == "Kernel Name"
             kernel === nothing || throw(ArgumentError("$(at(n)): the kernel block before this one has no column header"))
-            length(f) >= 2 || throw(ArgumentError("$(at(n)): a kernel block without a name"))
+            length(f) >= 2 && !isempty(strip(f[2])) || throw(ArgumentError("$(at(n)): a kernel block without a name"))
             kernel = f[2]
             header = nothing
         elseif f[1] == "Address"
             kernel === nothing && throw(ArgumentError("$(at(n)): a column header without a kernel name before it"))
             length(f) >= 2 && f[2] == "Source" || throw(ArgumentError("$(at(n)): expected the columns Address, Source, …; " *
                 "export the SASS view (`--page source --print-source sass`)"))
+            length(f) > 2 || throw(ArgumentError("$(at(n)): the block has no metric column: the collection asked for no per-instruction metric"))
+            allunique(f) || throw(ArgumentError("$(at(n)): a column appears twice in the header"))
             header = f
             push!(blocks, _SourceBlock(kernel, f[3:end], UInt64[], String[], Vector{String}[]))
             kernel = nothing
@@ -151,6 +155,8 @@ function _read_source_page(path::AbstractString)
             # the join looks an instruction up by its offset: two rows at one address would be one of them
             isempty(b.addresses) || a > b.addresses[end] || throw(ArgumentError("$(at(n)): instruction addresses must increase " *
                 "within a kernel block, got $(f[1]) after 0x$(string(b.addresses[end]; base = 16))"))
+            isempty(b.addresses) || a - b.addresses[1] <= typemax(Int32) || throw(ArgumentError("$(at(n)): $(f[1]) is more than 2 GiB " *
+                "from the block's first instruction: not one kernel's code"))
             push!(b.addresses, a)
             push!(b.instructions, String(strip(f[2])))
             push!(b.rows, f[3:end])
@@ -199,39 +205,36 @@ function _instruction_counters(blocks::Vector{_SourceBlock})
 end
 
 """
-    hw_counter_instructions(path; combine = true) -> Vector{InstructionCounters}
+    hw_counter_instructions(path; combine = false) -> Vector{InstructionCounters}
 
 Read the per-instruction counters of a collection from the CSV export of Nsight Compute's source
-page (the command of [`hw_counter_source_command`](@ref)). The collection must have asked for
+page (the command of [`hw_counter_source_command`](@ref)): one [`InstructionCounters`](@ref)
+per profiled launch, in the order of the export. The collection must have asked for
 per-instruction metrics: the `:traffic` preset of [`COUNTER_SETS`](@ref), or names from
 `ncu --query-metrics-collection source` (`inst_executed`, `memory_type`,
 `memory_l2_theoretical_sectors_global`, …) in `metrics`. NVIDIA only: there is no AMD
 counterpart.
 
 The export must be the tool's own: one block per profiled launch with the kernel's whole code,
-addresses increasing. Lines of the tool's messages (`==WARNING== …`) are skipped; anything else
-that is not a block is an `ArgumentError`.
+addresses increasing. Lines of the tool's messages (`==WARNING== …`) are skipped, an
+`==ERROR==` line and anything else that is not a block is an `ArgumentError`.
 
-With `combine = true` the launches of one kernel become one [`InstructionCounters`](@ref), in
-order of first appearance, with every numeric metric summed over them. That is right for
-counts (executed instructions, sectors, samples) and wrong for ratios (`derived__*`): read
-those per launch with `combine = false`, which returns one entry per profiled launch.
-
-Launches are summed when they have the same name and the same instruction (predicate, opcode,
-operands) at every offset, and when no instruction has two different descriptive values. One
-name with different code (a kernel recompiled between launches) stays separate entries, and so
-do two launches in which one generic access went to different address spaces: it could not be
-one row. The name is the one the tool printed; a collection that renames or shortens kernel
-names can give two kernels one name, and they are still told apart by their code.
+[`memory_traffic`](@ref) takes the whole vector and sums the launches of one kernel itself,
+after it has decided, launch by launch, what each instruction did. `combine = true` sums
+here instead: the launches with the same name, the same instruction text at every offset and
+no instruction with two different descriptive values become one entry with every numeric
+metric added up. That is a convenience for reading raw counts (executed instructions, sectors,
+samples); it is wrong for ratios (`derived__*`), a cell is the sum of the launches that printed
+a value, and a join of a combined entry cannot tell in which launch a predicate was false.
 """
-function hw_counter_instructions(path::AbstractString; combine::Bool = true)
+function hw_counter_instructions(path::AbstractString; combine::Bool = false)
     blocks = _read_source_page(path)
     combine || return [_instruction_counters([b]) for b in blocks]
     groups = Vector{_SourceBlock}[]
-    keys_ = Tuple{String, Vector{String}}[]
+    keys_ = Tuple{String, Vector{UInt64}, Vector{String}}[]
     labels = Dict{String, Vector{String}}[]      # per group: the descriptive values seen so far
     for b in blocks
-        key = (b.kernel, _profile_code(b.addresses .- first(b.addresses), b.instructions))
+        key = (b.kernel, b.addresses .- first(b.addresses), b.instructions)
         i = findfirst(k -> keys_[k] == key && _labels_agree(labels[k], b), eachindex(groups))
         i === nothing && (push!(groups, _SourceBlock[]); push!(keys_, key); push!(labels, Dict{String, Vector{String}}()); i = length(groups))
         push!(groups[i], b)

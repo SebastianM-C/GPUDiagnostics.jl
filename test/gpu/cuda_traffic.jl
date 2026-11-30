@@ -1,6 +1,9 @@
 # CUDA-only section of runtests.jl (uses its `backend`): memory traffic per instruction, on the
 # calibration kernels of traffic_probe.jl. The static half runs on every NVIDIA GPU; the measured half
 # runs the probe under Nsight Compute in a second process and is skipped (not failed) without it.
+# Some assertions are about what the compiler did with these kernels (every local access of the wide
+# kernel a tagged spill, 16 local stores per warp for the aggregate): they held on sm_80 and sm_90 with
+# the CUDA.jl of the captures, and another compiler version may place spills or stores differently.
 include(joinpath(@__DIR__, "traffic_probe.jl"))
 
 @testset "memory traffic per instruction (measured half skipped without Nsight Compute)" begin

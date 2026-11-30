@@ -693,7 +693,8 @@ prints it) or `:nvidia` (SASS as `nvdisasm --print-code` prints it). Fields:
   debug level 0, `julia -g0`, has none);
 - `code` — the instruction sequence of an NVIDIA listing, one line per instruction (offset,
   predicate, opcode and operands without the disassembler's annotations and branch targets):
-  what [`memory_traffic`](@ref) holds a profile against. Empty on AMD.
+  what [`memory_traffic`](@ref) holds a profile against. Its format is not part of the API.
+  Empty on AMD.
 """
 function instruction_mix(text::AbstractString, vendor::Symbol)
     blocks = _parse_machine_code(text, vendor)

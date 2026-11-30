@@ -174,8 +174,8 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "went), its direction and width, the sectors its global accesses addressed against the ideal number " *
         "(memory_l2_theoretical_sectors_global and _ideal: 4 per full warp for a unit-stride Float32 load, 32 " *
         "for a gather), the local sectors, and the periodic program-counter samples taken at it " *
-        "(smsp__pcsamp_sample_count, in any state of the warp: a warp that waits for a load is sampled at the " *
-        "instruction that needs the value). The sector metrics are the tool's theoretical counts: what the " *
+        "(smsp__pcsamp_sample_count, in any state of the warp; no stall reason comes with it, and the counts " *
+        "differ from run to run). The sector metrics are the tool's theoretical counts: what the " *
         "accesses address, not what reached L2 or DRAM. All of these are in the report file, not in the raw CSV, " *
         "which has their kernel sums only: export them with hw_counter_source_command and read them with " *
         "hw_counter_instructions. The kernel-level counters next to them are what the per-instruction sums are " *
@@ -187,8 +187,8 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "replayed passes of each launch (five on sm_90 and sm_80), so they agree with each other when the " *
         "launch does the same work in every pass (kernels with atomics on shared data differed by up to 1 in " *
         "100,000 executed instructions between passes). The spill counter counts a tagged instruction at every " *
-        "execution, whatever its predicate. The duration of this collection is the profiler's, not a timing of " *
-        "the kernel.",
+        "execution, whatever its predicate. The duration is the profiler's measurement under its own " *
+        "conditions, not a benchmark.",
     :limiter => "What limits the kernel: speed of light (sm__throughput, gpu__compute_memory_throughput and " *
         "gpu__dram_throughput as fractions of their sustained peak over the elapsed cycles → " *
         "nvidia_sm_throughput, nvidia_memory_throughput, nvidia_dram_throughput), achieved and theoretical " *

@@ -61,12 +61,14 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
 - **The measured join checks the code, not the name.** `memory_traffic(mix, ics)` refuses a profile whose
   instructions differ from the listing (predicate and opcode at every offset, operands on memory
   instructions: another specialization, target or package version) and says why; pass the whole collection
-  and it picks the matching kernel. Its counts are per warp (`executed`) or per predicated-on thread
-  (`thread_executed`, `bytes`); an instruction whose predicate was never true is in no class. Sectors are
-  what the accesses address, not what reached L2 or DRAM: they rank demand, the hit rates and `:limiter`
-  say whether it limits. A sample is where the program counter was (a waiting warp is sampled at the
-  instruction that needs the value), and the line table of a function that was not inlined can be wrong:
-  trust `function_name` there. Durations of this collection are the profiler's, not timings.
+  (one entry per launch, the default of `hw_counter_instructions`) and it joins each launch of the matching
+  kernel and sums them; do not join `combine = true` entries. Counts are per warp (`executed`) or per
+  predicated-on thread (`thread_executed`, `bytes`); an instruction whose predicate no thread took in a
+  launch is in no class there (`accessed`). Sectors are what the accesses address, not what reached L2 or
+  DRAM: they rank demand, `:l2` (hit rate) and `:limiter` (throughputs) say whether it limits. A sample is
+  where the program counter was, with no stall reason, and the line table of a function that was not
+  inlined can be wrong: trust `function_name` there. Durations of this collection are the profiler's
+  measurement under replay, not a benchmark.
 - **`compute_util` is per-vendor.** NVML = fraction of time any kernel was resident; amdgpu = closer to
   SM busy. Compare within a vendor only. `thread_fill_occupancy` is a static upper bound.
 - **Read busy medians.** `<col>_busy_mean` / `_busy_median` (rows with `compute_util ≥ 0.5`), not window
