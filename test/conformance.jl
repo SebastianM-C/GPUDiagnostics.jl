@@ -8,14 +8,15 @@ using GPUDiagnostics, Test
 using GPUDiagnostics: FEATURES
 
 """
-    conformance(backend; kernel = nothing, peak_threads = 2^12)
+    conformance(backend; kernel = nothing, launch = nothing, peak_threads = 2^12)
 
 Check `backend` against its declared capabilities. `kernel` is a `CompiledKernel` of this
 backend for the `:resources` / `:native_mix` / `:ir_mix` shape checks (skipped when `nothing`;
-the *unsupported* checks run regardless with a placeholder kernel). `peak_threads` sizes the
-FP64 probe.
+the *unsupported* checks run regardless with a placeholder kernel). `launch` is a function that
+launches at least one kernel on `backend`, for the `:launch_records` check that needs a real
+record (skipped when `nothing`). `peak_threads` sizes the FP64 probe.
 """
-function conformance(backend; kernel = nothing, peak_threads = 2^12)
+function conformance(backend; kernel = nothing, launch = nothing, peak_threads = 2^12)
     caps = capabilities(backend)
     placeholder = CompiledKernel("k", "sig", 256, nothing)
     has(f) = f in caps
@@ -113,6 +114,29 @@ function conformance(backend; kernel = nothing, peak_threads = 2^12)
                 @test compiled_kernels(() -> nothing, backend; pattern = r"no such kernel \d{9}") |> isempty
             else
                 @test_throws BackendUnsupported compiled_kernels(() -> nothing, backend)
+            end
+        end
+
+        @testset ":launch_records" begin
+            if has(:launch_records)
+                @test has(:kernel_inventory)
+                ks = compiled_kernels(() -> nothing, backend; launches = true)
+                @test ks isa Vector{<:CompiledKernel} && isempty(ks)
+                t = kernel_times(() -> nothing, backend)         # a block that looked up nothing still has its table
+                @test t isa KernelTimes && t.status === :recorded && t.wall_s > 0
+                @test t.launches == 0 && t.busy_s == 0 && t.kernel_s == 0 && isempty(t.rows)   # and launched nothing
+                if launch !== nothing                            # a real record, joined to its kernel
+                    ks = compiled_kernels(launch, backend; launches = true)
+                    @test !isempty(ks) && first(ks).recording.status === :recorded
+                    @test sum(k -> length(k.launches), ks) >= 1 && first(ks).recording.launches >= 1
+                    tl = kernel_times(launch, backend)
+                    @test tl.launches >= 1 && any(r -> r.matched, tl.rows) && 0 <= tl.busy_s <= tl.wall_s
+                end
+            else
+                ran = Ref(false)
+                @test_throws BackendUnsupported compiled_kernels(() -> (ran[] = true), backend; launches = true)
+                @test_throws BackendUnsupported kernel_times(() -> (ran[] = true), backend)
+                @test !ran[]                                     # refused before f runs
             end
         end
 

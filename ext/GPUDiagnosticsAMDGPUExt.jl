@@ -229,6 +229,29 @@ function GD.backend_kernel_occupancy(::ROCBackend, k::RecordedKernel, block_size
     )
 end
 
+# The occupancy API's workgroup size (`hipModuleOccupancyMaxPotentialBlockSize`), which AMDGPU.jl's
+# KernelAbstractions backend starts from when the workgroup size is dynamic
+# (`ROCKernels.launch_threads`), capped at the function's maximum threads per block: on an MI350X
+# HIP suggested 1024 for a kernel whose static workgroup of 128 caps it at 128.
+function GD.backend_suggested_block_size(::ROCBackend, k::RecordedKernel)
+    HIP = AMDGPU.HIP
+    isdefined(HIP, :launch_configuration) && isdefined(HIP, :max_threads_per_block) || return nothing
+    return AMDGPU.device!(k.dev) do
+        min(Int(HIP.launch_configuration(k.fun).groupsize), Int(HIP.max_threads_per_block(k.fun)))
+    end
+end
+
+# The block size of a launch over `ndrange`: KernelAbstractions' launch geometry (in the package)
+# with the tuning AMDGPU.jl's `KI.launch_configuration` returns, `ROCKernels.launch_threads`, on the
+# kernel's device.
+function GD.backend_predicted_block_size(b::ROCBackend, ck::GD.CompiledKernel{<:RecordedKernel}, ndrange::Tuple)
+    isdefined(AMDGPU, :ROCKernels) && isdefined(AMDGPU.ROCKernels, :launch_threads) || return nothing
+    fun = ck.kernel.fun
+    return AMDGPU.device!(ck.kernel.dev) do
+        GD._ka_launch_block_size(b, ck, ndrange, n -> AMDGPU.ROCKernels.launch_threads(fun, n, typemax(Int)); checked = GD._prediction_checked(:AMDGPU, pkgversion(AMDGPU)))
+    end
+end
+
 function GD.backend_kernel_isa_info(::ROCBackend, ck::GD.CompiledKernel{<:RecordedKernel})
     try
         io = IOBuffer()

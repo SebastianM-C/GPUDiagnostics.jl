@@ -21,7 +21,7 @@ const GPUDIAGNOSTICS_SCHEMA = 2
 
 Flat, TOML-safe dictionary of a result — `KernelResources`, `KernelInstructionMix` /
 `InstructionMix`, `IRMix`, `MemoryTraffic`, `CacheTraffic`, `FP64IssueFloor`, `PeakProbe`, `LaunchTimer`, `GPUTelemetry`,
-`HWCounters` —
+`HWCounters`, `KernelTimes` —
 with every key prefixed by `prefix` (the convention used by the first consumer: `kernel_`,
 `kernel_mix_`, `kernel_ir_`, `sampler_`, `hw_`), ready to `merge!` into a run manifest.
 Values are `Int`, `Float64`, `Bool`, `String` or vectors of those; `Symbol`s become strings;
@@ -49,8 +49,12 @@ _newdict() = Dict{String, Any}("gpudiagnostics_schema" => GPUDIAGNOSTICS_SCHEMA)
 # ---- KernelResources
 function diagnostics_dict(r::KernelResources; prefix::AbstractString = "")
     d = _newdict()
-    for k in (:name, :block_size, :registers, :local_mem_bytes, :shared_mem_bytes, :const_mem_bytes, :max_threads_per_block)
+    for k in (:name, :block_size, :block_size_source, :registers, :local_mem_bytes, :shared_mem_bytes, :const_mem_bytes, :max_threads_per_block)
         _put!(d, prefix, k, getfield(r, k))
+    end
+    if !isempty(r.launched_block_sizes)   # threads per block and their launch counts, most launches first
+        _put!(d, prefix, :launched_block_sizes, first.(r.launched_block_sizes))
+        _put!(d, prefix, :launched_block_size_launches, last.(r.launched_block_sizes))
     end
     if !ismissing(r.occupancy)
         o = r.occupancy
@@ -217,6 +221,22 @@ function diagnostics_dict(t::LaunchTimer; prefix::AbstractString = "")
     _put!(d, prefix, :first_s, map(first, per))
     _put!(d, prefix, :median_s, map(v -> Float64(Statistics.median(v)), per))
     _put!(d, prefix, :max_s, map(maximum, per))
+    return d
+end
+
+# ---- KernelTimes: under their own stem `times_` (so that they do not collide with LaunchTimer's
+# keys under one prefix): the block's figures, then one vector per scalar row field, in row order.
+# The per-row block-size vectors are not written: a dict value is a scalar or a vector of scalars.
+const _KERNEL_TIMES_BLOCK_KEYS = (:wall_s, :busy_s, :kernel_s, :overlap_s, :outside_s, :launches, :status, :reason, :detail)
+const _KERNEL_TIMES_ROW_KEYS = (:entry, :name, :signature, :device, :matched, :launches, :total_s, :median_s, :min_s, :max_s, :share)
+function diagnostics_dict(t::KernelTimes; prefix::AbstractString = "")
+    d = _newdict()
+    for k in _KERNEL_TIMES_BLOCK_KEYS
+        _put!(d, prefix, "times_" * String(k), getfield(t, k))
+    end
+    for k in _KERNEL_TIMES_ROW_KEYS
+        _put!(d, prefix, "times_kernel_" * String(k), [getfield(r, k) for r in t.rows])
+    end
     return d
 end
 

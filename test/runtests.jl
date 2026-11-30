@@ -3,7 +3,7 @@ using GPUDiagnostics: _fma_chain_reference, _fma_chain_kernel!, _PEAK_CHAINS, _p
 using GPUDiagnostics: _static_workgroup_size, _parse_amdgpu_kernel_info, backend_wrap_kernel, _parse_ptxas_verbose
 using GPUDiagnostics: _classify, _parse_machine_code, _natural_loops, FP64_CLASSES, _ir_counts, IR_FP64_CLASSES
 import KernelAbstractions as KA
-using KernelAbstractions: CPU, Backend
+using KernelAbstractions: CPU, Backend, @kernel, @index
 using Test
 using Aqua
 import LLVM     # parses the IR fixtures; loads no extension (those also need CUDA/AMDGPU and GPUCompiler)
@@ -11,6 +11,12 @@ import LLVM     # parses the IR fixtures; loads no extension (those also need CU
 # A KA backend with no vendor extension — exercises the "load CUDA.jl or AMDGPU.jl" fallbacks.
 struct NoVendorBackend <: Backend end
 include("conformance.jl")
+
+# A dynamic KernelAbstractions kernel, for the launch-geometry prediction on the CPU backend.
+@kernel function cpu_geo!(out)
+    I = @index(Global, Linear)
+    @inbounds out[I] = 1
+end
 
 # Stand-in for the LLVM.jl surface `GPUDiagnostics._ir_counts` uses (see the IR walker testset).
 module FakeLLVM
@@ -547,6 +553,334 @@ end
             (; active_blocks_per_sm = 0, warp_size = 32, max_threads_per_sm = 0, shared_mem_per_sm = 0)
         @test ismissing(kernel_resources(FakeZeroCapGPU(), ck).occupancy)
         @test length(kernel_resources(() -> nothing, FakeGPU(); pattern = "StaticSize")) == 1
+
+        # where the block size comes from
+        @test r.block_size_source === :static && isempty(r.launched_block_sizes) && r2.block_size_source === :given
+        @test occursin("(static)", sprint(show, r)) && occursin("the static workgroup size", txt)
+        choose = GPUDiagnostics._choose_block_size
+        @test choose((;)) == (256, :assumed)
+        @test choose((; suggested = 768)) == (768, :suggested)
+        @test choose((; launched = 384, suggested = 768)) == (384, :launched)
+        @test choose((; predicted = 700, launched = 384, suggested = 768)) == (700, :predicted)
+        @test choose((; static = 128, predicted = 700, launched = 384)) == (128, :static)
+        @test choose((; given = 64, static = 128)) == (64, :given)
+        @test choose((; given = nothing, static = nothing, launched = nothing, suggested = Returns(nothing))) == (256, :assumed)
+        called = Ref(false)                                   # later candidates are not computed
+        @test choose((; static = 128, suggested = () -> (called[] = true; 768))) == (128, :static) && !called[]
+        @test [s for s in BLOCK_SIZE_SOURCES] == [:given, :static, :predicted, :launched, :suggested, :assumed]
+        launch(b) = KernelLaunch(b, (10, 1, 1), 0.0, 1.0e-6, 1, 1)
+        sizes = GPUDiagnostics._launched_block_sizes
+        @test sizes([launch((768, 1, 1)), launch((96, 8, 1)), launch((1024, 1, 1)), launch((128, 1, 1))]) ==
+            [768 => 2, 1024 => 1, 128 => 1]                   # most launches first, ties to the larger
+        @test isempty(sizes(KernelLaunch[]))
+        # a dynamic kernel: launched, suggested, predicted, assumed
+        dk = FakeKernel{typeof(closure), Tuple{ctx(KA.NDIteration.DynamicSize), typeof(closure), Int}}(closure)
+        dck = backend_wrap_kernel(dk)
+        @test dck.workgroup_size === nothing && dck.launches === nothing && dck.recording === nothing
+        @test kernel_resources(FakeGPU(), dck).block_size_source === :assumed     # no suggestion hook
+        @test kernel_resources(FakeGPU(), dck; ndrange = 1000).block_size_source === :assumed   # nor a prediction
+        GPUDiagnostics.backend_suggested_block_size(::FakeGPU, k::FakeKernel) = 640
+        rs = kernel_resources(FakeGPU(), dck)
+        @test (rs.block_size, rs.block_size_source) == (640, :suggested) && occursin("not a launch", sprint(show, MIME"text/plain"(), rs))
+        @test kernel_resources(FakeNoOccGPU(), dck).block_size_source === :assumed   # no :occupancy: the hook is not asked
+        rec = LaunchRecording(:recorded, nothing, "", 1.0, 3, Pair{String, KernelLaunch}[], 3.0e-6, 3.0e-6)
+        lck = CompiledKernel(dck.name, dck.signature, nothing, dk, [launch((384, 1, 1)), launch((384, 1, 1)), launch((512, 1, 1))], rec)
+        rl = kernel_resources(FakeGPU(), lck)
+        @test (rl.block_size, rl.block_size_source) == (384, :launched) && rl.launched_block_sizes == [384 => 2, 512 => 1]
+        @test occursin("384 ×2, 512 ×1", sprint(show, MIME"text/plain"(), rl)) && occursin("3 launches", sprint(show, lck))
+        dl = diagnostics_dict(rl; prefix = "kernel_")
+        @test dl["kernel_block_size_source"] == "launched" && dl["kernel_launched_block_sizes"] == [384, 512] &&
+            dl["kernel_launched_block_size_launches"] == [2, 1]
+        @test !haskey(diagnostics_dict(rs), "launched_block_sizes") && diagnostics_dict(rs)["block_size_source"] == "suggested"
+        rg = kernel_resources(FakeGPU(), lck; block_size = 128)          # given, and the launches still listed
+        @test rg.block_size_source === :given && rg.launched_block_sizes == [384 => 2, 512 => 1]
+        GPUDiagnostics.backend_predicted_block_size(::FakeGPU, c::CompiledKernel{<:FakeKernel}, nd::Tuple) = prod(nd) < 768 ? prod(nd) : 768
+        rp = kernel_resources(FakeGPU(), lck; ndrange = (10, 10))
+        @test (rp.block_size, rp.block_size_source) == (100, :predicted)
+        @test kernel_resources(FakeGPU(), lck; ndrange = 5000).block_size == 768
+        @test kernel_resources(FakeGPU(), ck; ndrange = 5000).block_size_source === :static   # static wins
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; ndrange = (10, 0))
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; ndrange = 2.5)
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; block_size = -1)
+        # the launch-geometry prediction: what it refuses, and a static size answered without the backend
+        geo = GPUDiagnostics._ka_launch_block_size
+        never(n) = error("the tuning is not asked for a static size")
+        sk = CompiledKernel("k", "sig", 128, FakeKernel{typeof(sin), Tuple{ctx(KA.NDIteration.StaticSize{(128,)}), Int}}(sin))
+        @test geo(CPU(), sk, (1000,), never; checked = true) == 128
+        @test_throws ArgumentError geo(CPU(), sk, (10, 10), never; checked = true)     # compiled for one dimension
+        notka = CompiledKernel("k", "sig", nothing, FakeKernel{typeof(sin), Tuple{Int}}(sin))
+        @test_throws ArgumentError geo(CPU(), notka, (1000,), never; checked = true)   # not a KernelAbstractions kernel
+        @test_throws ArgumentError geo(CPU(), dck, (1000,), never; checked = true)     # a closure that carries state
+        # an unchecked KernelAbstractions version: no prediction, and the kernel's layout is not read, so
+        # nothing throws for a layout reason (an invalid ndrange still throws, in kernel_resources)
+        dyn1 = CompiledKernel("k", "sig", nothing, FakeKernel{typeof(sin), Tuple{ctx(KA.NDIteration.DynamicSize), Int}}(sin))
+        @test all(c -> geo(CPU(), c..., never; checked = false) === nothing,
+            ((dyn1, (1000,)), (sk, (1000,)), (sk, (10, 10)), (notka, (1000,)), (dck, (1000,))))
+        # the gate: exact released versions of KernelAbstractions and of the vendor package, nothing in between
+        pc = GPUDiagnostics._prediction_checked
+        @test pc(:CUDA, v"6.5.1", v"0.10.9") && pc(:CUDA, v"6.5.1", v"0.10.7") && pc(:CUDA, v"6.5.1", v"0.10.8")
+        @test pc(:AMDGPU, v"2.12.0", v"0.10.7") && pc(:AMDGPU, v"2.13.1", v"0.10.9")
+        @test !pc(:CUDA, v"6.5.1", v"0.10.9-rc1") && !pc(:CUDA, v"6.5.1", v"0.10.10") && !pc(:CUDA, v"6.5.1", v"0.10.6")
+        @test !pc(:CUDA, v"6.5.2", v"0.10.9") && !pc(:CUDA, v"6.5.1-DEV", v"0.10.9") && !pc(:AMDGPU, v"2.13.0", v"0.10.9")
+        @test !pc(:Metal, v"1.0.0", v"0.10.9") && !pc(:CUDA, v"6.5.1", nothing) && !pc(:CUDA, nothing, v"0.10.9")
+        # every invalid ndrange is an ArgumentError, whatever the version and next to block_size
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; ndrange = big(2)^70)
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; ndrange = (2, big(2)^70), block_size = 64)
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; ndrange = (10, 0), block_size = 64)
+        @test_throws ArgumentError kernel_resources(FakeGPU(), lck; ndrange = 2.5, block_size = 64)
+        @test (@test_logs (:warn, r"the ndrange was not used, the block size is assumed") kernel_resources(FakeNoOccGPU(), dck; ndrange = 1000)).block_size_source === :assumed
+        @test_logs kernel_resources(FakeGPU(), ck; ndrange = 5000)                      # used or overruled by a static size: no warning
+        # the real dynamic path, with a stand-in for the backend's tuning: KernelAbstractions' launch
+        # functions on its CPU backend, which re-partitions the tuned threads with its own workgroup rule
+        function cpu_geo_kernel(nd; static = false)
+            obj = cpu_geo!(CPU())
+            static && (obj = KA.Kernel{typeof(CPU()), KA.NDIteration.DynamicSize, KA.NDIteration.StaticSize{nd}, typeof(obj.f)}(CPU(), obj.f))
+            sized = KA.sizes_only(obj)
+            r, wgs, iterspace, _ = KA.launch_config(sized, nd, nothing)
+            mode = KA.select_launch(sized, wgs, iterspace)
+            c = KA.mkcontext(obj, r, iterspace, mode; subgroups = KA.kernel_subgroups(obj))
+            TT = Tuple{typeof(c), Vector{Int}}
+            return CompiledKernel("gpu_cpu_geo!", string(TT), nothing, FakeKernel{typeof(obj.f), TT}(obj.f)), mode
+        end
+        asked = Int[]
+        tune(n) = (push!(asked, n); min(n, 768))
+        if pkgversion(KA) in GPUDiagnostics._KA_GEOMETRY_CHECKED
+            for nd in ((100,), (7, 5000), (100, 100, 100))
+                ckd, mode = cpu_geo_kernel(nd)
+                @test geo(CPU(), ckd, nd, tune; checked = true) == prod(KA.launch_workgroupsize(CPU(), mode, min(prod(nd), 768), nd))
+            end
+            @test asked == [100, 35_000, 1_000_000]                   # the tuning is asked with the ndrange's size
+            @test geo(CPU(), first(cpu_geo_kernel((100,))), (100,), tune; checked = true) == 100
+            @test geo(CPU(), first(cpu_geo_kernel((100,))), (100,), Returns(nothing); checked = true) === nothing   # no tuning answer
+            @test_throws ArgumentError geo(CPU(), first(cpu_geo_kernel((100,))), (10, 10), tune; checked = true)  # another specialization
+            # a kernel built with a static ndrange: KernelAbstractions refuses another range, as an ArgumentError
+            ckst = first(cpu_geo_kernel((128,); static = true))
+            @test_throws ArgumentError geo(CPU(), ckst, (64,), tune; checked = true)
+        else
+            @test geo(CPU(), first(cpu_geo_kernel((100,))), (100,), tune; checked = false) === nothing && isempty(asked)
+        end
+        # 0.8 constructors keep working
+        old = KernelResources("k", "sig", 256, 24, 0, 0, missing, 1024, missing, Dict{String, Any}())
+        @test old.block_size_source === :given && old.launched_block_sizes == Pair{Int, Int}[]
+        @test CompiledKernel("k", "sig", 256, nothing).launches === nothing
+        typed = CompiledKernel{Symbol}("k", "sig", 256, :kern)
+        @test typed isa CompiledKernel{Symbol} && typed.kernel === :kern && typed.launches === nothing && typed.recording === nothing
+        @test occursin("not recorded: cupti_in_use", sprint(show, CompiledKernel("k", "sig", nothing, nothing, nothing,
+            LaunchRecording(:not_recorded, :cupti_in_use, "x", 0.0, 0, Pair{String, KernelLaunch}[], missing, missing))))
+        @test occursin("block 384×1×1", sprint(show, launch((384, 1, 1))))
+        @test occursin("not recorded", sprint(show, LaunchRecording(:not_recorded, :nested, "", 0.0, 0, Pair{String, KernelLaunch}[], missing, missing)))
+    end
+
+    @testset "launch records: the join and its checks, on synthetic records" begin
+        row(corr, name, start, stop; block = (256, 1, 1)) = GPUDiagnostics._RecordRow((UInt32(corr), name, 1, 7, block, (4, 1, 1), Int64(start), Int64(stop)))
+        fns = [(; handle = UInt64(0x10), name = "k1"), (; handle = UInt64(0x20), name = "k2"), (; handle = UInt64(0x50), name = "k5")]
+        kernels = [CompiledKernel(fn.name, "sig", nothing, fn.handle) for fn in fns]
+        cbs(ps...) = Tuple{UInt32, UInt64}[(UInt32(c), UInt64(h)) for (c, h) in ps]
+        # a 10 µs block: k1 twice, k2 once, a library function (handle 0x90, which no entry holds), a
+        # record without a callback (a graph launch), a kernel launched before the block, and the record
+        # of a launch outside the window (another task's, while the recording stopped)
+        good() = (; value = kernels, ran = true, reason = nothing, detail = "", wall_s = 1.0e-5, block_ns = Int64(10_000),
+            records = [row(2, "k1", 3000, 5000; block = (128, 1, 1)), row(1, "k1", 1000, 2000), row(3, "k2", 2500, 2600),
+                row(4, "libk", 4000, 4100), row(99, "graph", 4500, 4600), row(100, "k1", -500, -100), row(200, "k1", 9000, 12_000)],
+            callbacks = cbs(1 => 0x10, 2 => 0x10, 3 => 0x20, 4 => 0x90), ncallbacks = 4, excluded = UInt32[200], dropped = 0, unreturned = 0)
+        with(cap; kw...) = merge(cap, values(kw))
+        addrec(cap, rs...) = with(cap; records = vcat(cap.records, rs...))
+        addcb(cap, ps...) = with(cap; callbacks = vcat(cap.callbacks, cbs(ps...)), ncallbacks = cap.ncallbacks + length(ps))
+        assemble(cap, f = fns) = GPUDiagnostics._assemble_launches(cap.value, f, cap)
+        ks, rec = assemble(good())
+        @test rec.status === :recorded && rec.reason === nothing && all(k -> k.recording === rec, ks)
+        @test [length(k.launches) for k in ks] == [2, 1, 0]          # k5 compiled, never launched: recorded, empty
+        l1, l2 = ks[1].launches                                       # in start order
+        @test l1.start_s ≈ 1.0e-6 && l1.duration_s ≈ 1.0e-6 && l2.block == (128, 1, 1) && l1.stream == 7 && l1.device == 1
+        @test first.(rec.unmatched) == ["libk", "graph"]              # named by their records
+        @test rec.wall_s == 1.0e-5 && rec.launches == 4                # the launch callbacks; the graph launch has none
+        # intervals (µs): k1 1-2 and 3-5, k2 2.5-2.6, libk 4-4.1, graph 4.5-4.6: busy 1-2, 2.5-2.6, 3-5
+        @test rec.busy_s ≈ 3.1e-6 && rec.kernel_s ≈ 3.3e-6 && ismissing(last(assemble(with(good(); dropped = 1))).busy_s)
+        reasons = Set{Symbol}()
+        notrec(cap, f = fns) = (r = last(assemble(cap, f)); push!(reasons, something(r.reason, :none)); (r.status, something(r.reason, :none)))
+        @test notrec(with(good(); ran = false, reason = :profiler_attached, detail = "ncu")) == (:not_recorded, :profiler_attached)
+        ks0, rec0 = assemble(with(good(); ran = false, reason = :cupti_in_use, detail = "x"), nothing)
+        @test all(k -> k.launches === nothing && k.recording === rec0, ks0) && rec0.detail == "x" && rec0.launches == 0
+        @test notrec(with(good(); dropped = 12)) == (:not_recorded, :records_dropped)
+        # the launch callbacks are counted apart from the entries they store
+        @test notrec(with(good(); ncallbacks = 5)) == (:not_recorded, :records_missing)
+        @test occursin("1 of 5 launch callbacks", last(assemble(with(good(); ncallbacks = 5))).detail)
+        @test notrec(addcb(good(), 5 => 0x20)) == (:not_recorded, :records_missing)          # a launch without a record
+        @test occursin("1 of 5 launches have no record", last(assemble(addcb(good(), 5 => 0x20))).detail)
+        # a buffer that did not come back may hold records: never a success
+        taken = last(assemble(with(good(); unreturned = 1)))
+        @test taken.reason === :buffers_unreturned && occursin("did not come back", taken.detail) && occursin("one possible cause", taken.detail)
+        @test notrec(with(good(); ncallbacks = 0, callbacks = cbs(), records = typeof(good().records)(), unreturned = 1)) ==
+            (:not_recorded, :buffers_unreturned)                     # also with nothing else seen
+        rn = last(assemble(with(good(); detail = "a note")))
+        @test rn.status === :recorded && rn.detail == "a note"        # a recorded recording keeps its note
+        # a failure the backend found after f ran: not recorded, with the launch callbacks it counted
+        rb = last(assemble(with(good(); reason = :foreign_buffer, detail = "2 completed buffers")))
+        @test (rb.status, rb.reason, rb.launches, rb.detail) == (:not_recorded, :foreign_buffer, 4, "2 completed buffers")
+        @test last(assemble(with(good(); dropped = 1, detail = "a note"))).detail == "1 records were dropped for want of buffer space; a note"
+        # launches outside the window: their records are dropped first, before any other check
+        @test notrec(with(good(); excluded = UInt32[])) == (:not_recorded, :timestamps_invalid)   # 9 to 12 µs of a 10 µs block
+        @test notrec(addrec(good(), row(201, "k1", 0, 0), row(202, "k2", 50, 40)), [fns...]) == (:not_recorded, :timestamps_missing)
+        @test notrec(with(addrec(good(), row(201, "k1", 0, 0), row(202, "k2", 50, 40)); excluded = UInt32[200, 201, 202])) == (:recorded, :none)
+        @test notrec(addcb(good(), 3 => 0x20)) == (:not_recorded, :join_mismatch)            # two callbacks, one id
+        @test notrec(addcb(addrec(good(), row(6, "k5", 6000, 6100)), 6 => 0x50)) == (:recorded, :none)   # and a well-formed extra
+        # the sanity check on names applies to the recorded kernels' own functions only
+        @test notrec(good(), [fns[1], (; handle = UInt64(0x20), name = "other"), fns[3]]) == (:not_recorded, :join_mismatch)
+        noname = last(assemble(good(), [fns[1], (; handle = UInt64(0x20), name = "", name_error = "cuFuncGetName returned 500"), fns[3]]))
+        @test noname.reason === :join_mismatch && occursin("did not give (cuFuncGetName returned 500)", noname.detail)
+        # a kernel object built before the block with `@cuda name = "k2"` and launched in it: a function no entry
+        # holds, joined by its handle, listed under its record's name next to the looked-up k2
+        pre = last(assemble(addcb(addrec(good(), row(7, "k2", 6000, 6100)), 7 => 0x91)))
+        @test pre.status === :recorded && count(p -> p.first == "k2", pre.unmatched) == 1 && pre.launches == 5
+        @test notrec(addrec(good(), row(1, "k1", 1000, 2000))) == (:not_recorded, :join_mismatch)  # two records, one id
+        @test notrec(addrec(good(), row(99, "graph", 4700, 4800))) == (:not_recorded, :join_mismatch)  # also without a callback
+        @test notrec(addrec(good(), row(77, "k2", 4700, 4800))) == (:not_recorded, :records_unattributed)
+        @test notrec(with(good(); records = vcat(good().records[2:end], row(2, "k1", 0, 0)))) == (:not_recorded, :timestamps_missing)
+        # times: a matched record lies inside the block, start before end; so does one without a callback
+        bad(r) = with(good(); records = vcat(filter(x -> x.corr != r.corr, good().records), r))
+        for r in (row(3, "k2", 2600, 2500), row(3, "k2", 2500, 10_001), row(3, "k2", -1, 2600), row(99, "graph", 4500, 12_000))
+            @test notrec(bad(r)) == (:not_recorded, :timestamps_invalid)
+        end
+        @test notrec(bad(row(3, "k2", 0, 10_000))) == (:recorded, :none)                     # the bounds themselves
+        # a kernel launched before the block (no callback, a start before it) is not in the capture, even when
+        # it runs into the block or past its end
+        @test notrec(bad(row(100, "k1", -500, 20_000))) == (:recorded, :none)
+        @test setdiff(reasons, [:none]) ⊆ first.(LAUNCH_NOT_RECORDED_REASONS)
+        @test length(LAUNCH_NOT_RECORDED_REASONS) == length(unique(first.(LAUNCH_NOT_RECORDED_REASONS)))
+        @test isbitstype(KernelLaunch) && sizeof(KernelLaunch) == 80     # the per-launch size the docs state
+        # whatever records pass the checks, the block's figures stay inside their definitions
+        lcg = Ref(UInt64(12345))
+        next(n) = (lcg[] = lcg[] * 6364136223846793005 + 1442695040888963407; Int((lcg[] >> 33) % n))
+        for trial in 1:200
+            n = 1 + next(6)
+            recs = [(s = next(10_001); row(i, "k1", s, s + next(10_001 - s))) for i in 1:n]
+            cap = with(good(); records = recs, callbacks = cbs((i => 0x10 for i in 1:n)...), ncallbacks = n)
+            r = last(assemble(cap))
+            @test r.status === :recorded && 0 <= r.busy_s <= r.wall_s && r.busy_s <= r.kernel_s + 1.0e-15
+            t = kernel_times(first(assemble(cap)))
+            @test t.outside_s >= 0 && t.overlap_s >= 0 && all(x -> 0 <= x.share <= x.launches, t.rows)
+        end
+        @test GPUDiagnostics._teardown_policy(nothing) == (; free_buffers = true, release_slot = true, poison = nothing)
+        torn = GPUDiagnostics._teardown_policy("cuptiActivityFlushAll: CUPTIError")
+        @test !torn.free_buffers && !torn.release_slot && occursin("cuptiActivityFlushAll: CUPTIError", torn.poison) &&
+            occursin("no recording starts again", torn.poison)
+
+        # compiled_kernels(…; launches = true) on a backend that declares :launch_records
+        struct FakeLaunchGPU <: Backend end
+        for f in (:kernel_inventory, :launch_records, :resources)
+            @eval GPUDiagnostics.supports(::FakeLaunchGPU, ::Val{$(QuoteNode(f))}) = true
+        end
+        CAPTURE = Ref{Any}(good())
+        KERNELS = Ref{Any}(kernels)
+        asked_fn = Ref(0)
+        MISSING_INTERNALS = Ref(false)
+        GPUDiagnostics.backend_record_kernels(f, ::FakeLaunchGPU) = (f(); KERNELS[])
+        GPUDiagnostics.backend_record_launches(f, ::FakeLaunchGPU) = merge(CAPTURE[], (; value = f()))
+        GPUDiagnostics.backend_kernel_function(h::UInt64) = (MISSING_INTERNALS[] && error("the backend's internals are missing");
+            asked_fn[] += 1; only(fn for fn in fns if fn.handle == h))
+        ran = Ref(0)
+        ks = compiled_kernels(() -> (ran[] += 1), FakeLaunchGPU(); launches = true)
+        @test ran[] == 1 && [length(k.launches) for k in ks] == [2, 1, 0] && asked_fn[] == 3
+        @test [k.name for k in compiled_kernels(() -> nothing, FakeLaunchGPU(); launches = true, pattern = "k2")] == ["k2"]
+        @test all(k -> k.launches === nothing && k.recording === nothing, compiled_kernels(() -> nothing, FakeLaunchGPU()))
+        CAPTURE[] = with(good(); dropped = 3)
+        ks = @test_logs (:warn, r"launches not recorded \(records_dropped\)") compiled_kernels(() -> nothing, FakeLaunchGPU(); launches = true)
+        @test all(k -> k.launches === nothing && k.recording.reason === :records_dropped, ks)
+        # a recording that stepped aside asks nothing more of the backend: here, the function handles throw
+        CAPTURE[] = with(good(); ran = false, reason = :cupti_unavailable, detail = "forced")
+        MISSING_INTERNALS[] = true
+        ks = @test_logs (:warn, r"not recorded \(cupti_unavailable\): forced") compiled_kernels(() -> (ran[] += 1), FakeLaunchGPU(); launches = true)
+        @test ran[] == 2 && length(ks) == 3 && all(k -> k.launches === nothing && k.recording.reason === :cupti_unavailable, ks)
+        MISSING_INTERNALS[] = false
+        @test_throws BackendUnsupported compiled_kernels(() -> (ran[] += 1), CPU(); launches = true)
+        @test ran[] == 2 && LAUNCHES_DEFAULT === false
+
+        # kernel_times(f, backend) on the same backend: the table of the block, also when no entry is left
+        CAPTURE[] = with(good(); ran = false, reason = :cupti_unavailable, detail = "forced")
+        MISSING_INTERNALS[] = true
+        timed = Ref(0)
+        t0 = @test_logs (:warn, r"kernel_times: launches not recorded \(cupti_unavailable\): forced") kernel_times(() -> (timed[] += 1), FakeLaunchGPU())
+        @test timed[] == 1 && t0 isa KernelTimes && isempty(t0.rows) && t0.wall_s >= 0 && t0.launches == 0
+        @test (t0.status, t0.reason, t0.detail) == (:not_recorded, :cupti_unavailable, "forced") && ismissing(t0.busy_s) && ismissing(t0.outside_s)
+        @test occursin("not recorded", sprint(show, t0)) && occursin("forced", sprint(show, MIME"text/plain"(), t0))
+        @test !haskey(diagnostics_dict(t0), "times_busy_s") && diagnostics_dict(t0)["times_status"] == "not_recorded"
+        MISSING_INTERNALS[] = false
+        CAPTURE[] = good()
+        t = kernel_times(() -> (timed[] += 1), FakeLaunchGPU())
+        @test timed[] == 2 && t.rows[1].name == "k1" && t.rows[1].launches == 2 && t.launches == 4 && length(t.rows) == 4
+        @test t.status === :recorded && sum(r.launches for r in t.rows) == 5   # the rows count records, the graph launch's too
+        @test Set((r.name, r.matched) for r in t.rows) == Set([("k1", true), ("k2", true), ("libk", false), ("graph", false)])
+        tp = kernel_times(() -> nothing, FakeLaunchGPU(); pattern = "no such kernel")
+        @test Set(r.name for r in tp.rows) == Set(["libk", "graph"]) && tp.busy_s == t.busy_s && tp.launches == 4
+        KERNELS[] = CompiledKernel[]                                  # the block looked up no kernel
+        @test isempty(compiled_kernels(() -> nothing, FakeLaunchGPU(); launches = true))
+        tn = kernel_times(() -> nothing, FakeLaunchGPU())             # every launch is then unmatched, named by its record
+        @test Set((r.name, r.matched, r.launches) for r in tn.rows) == Set([("k1", false, 2), ("k2", false, 1), ("libk", false, 1), ("graph", false, 1)])
+        @test tn.launches == 4 && tn.busy_s == t.busy_s && all(r -> r.entry == 0, tn.rows)
+        KERNELS[] = kernels
+        @test_throws BackendUnsupported kernel_times(() -> (timed[] += 1), CPU())
+        @test timed[] == 2
+    end
+
+    @testset "kernel_times: per-kernel device time of a recorded block" begin
+        L(start, dur; block = (256, 1, 1), device = 1) = KernelLaunch(block, (4, 1, 1), start, dur, 1, device)
+        launches_a = [L(0.0, 4.0e-3), L(5.0e-3, 2.0e-3; block = (128, 1, 1)), L(8.0e-3, 3.0e-3)]
+        launches_b = [L(1.0e-3, 2.0e-3)]                                 # overlaps a's first launch (another stream)
+        unmatched = ["gemm" => L(12.0e-3, 1.0e-3), "gemm" => L(14.0e-3, 1.0e-3), "gemm" => L(16.0e-3, 1.0e-3; device = 2)]
+        every = vcat(launches_a, launches_b, last.(unmatched))
+        busy = GPUDiagnostics._busy_s(every)
+        @test busy ≈ 12.0e-3                                              # 0-4, 5-7, 8-11, 12-13, 14-15, 16-17 ms
+        @test GPUDiagnostics._busy_s(KernelLaunch[]) == 0
+        rec = LaunchRecording(:recorded, nothing, "", 20.0e-3, 7, unmatched, busy, sum(l -> l.duration_s, every))
+        ka = CompiledKernel("gpu_a", "sig_a", nothing, :kernel_a, launches_a, rec)
+        kb = CompiledKernel("gpu_b", "sig_b", nothing, :kernel_b, launches_b, rec)
+        k0 = CompiledKernel("gpu_never", "sig", nothing, :kernel_0, KernelLaunch[], rec)
+        t = kernel_times([ka, kb, k0])
+        @test t isa KernelTimes && length(t) == 4                         # a, b, gemm on device 1 and 2; not the unlaunched kernel
+        @test [(r.name, r.device, r.matched, r.launches) for r in t.rows] ==
+            [("gpu_a", 1, true, 3), ("gpu_b", 1, true, 1), ("gemm", 1, false, 2), ("gemm", 2, false, 1)]
+        a = t.rows[1]
+        @test a.total_s ≈ 9.0e-3 && a.median_s ≈ 3.0e-3 && a.min_s ≈ 2.0e-3 && a.max_s ≈ 4.0e-3 && a.share ≈ 0.45
+        @test a.block_sizes == [256, 128] && a.block_size_launches == [2, 1] && a.signature == "sig_a"
+        @test t.wall_s == 20.0e-3 && t.busy_s ≈ 12.0e-3 && t.kernel_s ≈ 14.0e-3 && t.overlap_s ≈ 2.0e-3 && t.outside_s ≈ 8.0e-3
+        @test t.launches == 7 && sum(r.launches for r in t.rows) == 7
+        @test kernel_times([kb]).busy_s == t.busy_s                       # filtered entries: the block's figures stay
+        @test kernel_times([ka, kb, ka, k0, kb]).rows == t.rows           # an entry passed twice counts once, at its first index
+        @test [r.entry for r in t.rows] == [1, 2, 0, 0]
+        # two compilations of one name and signature (say, with and without always_inline): two rows, told apart by entry
+        ka2 = CompiledKernel("gpu_a", "sig_a", nothing, :kernel_a_inline, launches_b, rec)
+        t2 = kernel_times([ka, ka2])
+        @test count(r -> r.name == "gpu_a", t2.rows) == 2 && Set(r.entry for r in t2.rows if r.matched) == Set([1, 2])
+        # two entries holding one kernel object are one entry
+        @test count(r -> r.matched, kernel_times([ka, CompiledKernel("gpu_a_again", "sig", nothing, :kernel_a, launches_a, rec)]).rows) == 1
+        txt = sprint(show, MIME"text/plain"(), t)
+        @test occursin("can sum to more than 1", txt) && occursin("shared", txt) && occursin("clocks the device held", txt)
+        @test occursin("process-wide", txt)
+        @test occursin("(not an entry) gemm", txt) && occursin("[device 2]", txt) && occursin("KernelTimes(4 kernels", sprint(show, t))
+        @test GPUDiagnostics.Tables.istable(t) && length(collect(GPUDiagnostics.Tables.rows(t))) == 4
+        @test GPUDiagnostics.Tables.schema(t).names[1:5] == (:entry, :name, :signature, :device, :matched)
+        @test (t.status, t.reason, t.detail) == (:recorded, nothing, "")
+        d = diagnostics_dict(t; prefix = "launch_")
+        @test d["launch_times_wall_s"] == 20.0e-3 && d["launch_times_outside_s"] ≈ 8.0e-3 && d["launch_times_launches"] == 7
+        @test d["launch_times_kernel_name"] == ["gpu_a", "gpu_b", "gemm", "gemm"] && d["launch_times_kernel_launches"] == [3, 1, 2, 1]
+        @test d["launch_times_kernel_matched"] == [true, true, false, false] && length(d["launch_times_kernel_share"]) == 4
+        @test all(v isa Union{Int, Float64, Bool, String, Vector{<:Union{Int, Float64, Bool, String}}} for v in values(d))
+        # exactly the keys the docs list, and none of a LaunchTimer's under the same prefix
+        written = Set(replace(k, "launch_" => ""; count = 1) for k in keys(d) if k != "gpudiagnostics_schema")
+        @test written == Set(vcat(["times_" * String(k) for k in (:wall_s, :busy_s, :kernel_s, :overlap_s, :outside_s, :launches, :status, :detail)],
+            ["times_kernel_" * String(k) for k in (:entry, :name, :signature, :device, :matched, :launches, :total_s, :median_s, :min_s, :max_s, :share)]))
+        @test d["launch_times_status"] == "recorded" && d["launch_times_kernel_entry"] == [1, 2, 0, 0]
+        timer = LaunchTimer(); lane = launch_lane(timer, CPU()); launch_tock!(timer, lane, CPU(), launch_tick(timer, CPU()))
+        @test intersect(keys(diagnostics_dict(timer; prefix = "launch_")), keys(d)) == Set(["gpudiagnostics_schema"])
+        notrec = LaunchRecording(:not_recorded, :profiler_attached, "ncu", 1.0, 0, Pair{String, KernelLaunch}[], missing, missing)
+        e = try kernel_times([CompiledKernel("k", "s", nothing, nothing, nothing, notrec)]) catch err; err end
+        @test e isa ArgumentError && occursin("profiler_attached", e.msg)
+        @test_throws ArgumentError kernel_times(CompiledKernel[])
+        @test_throws ArgumentError kernel_times([CompiledKernel("k", "s", 256, nothing)])  # launches not asked for
+        other = LaunchRecording(:recorded, nothing, "", 1.0, 0, Pair{String, KernelLaunch}[], 0.0, 0.0)
+        @test_throws ArgumentError kernel_times([ka, CompiledKernel("k", "s", nothing, nothing, KernelLaunch[], other)])
+        empty_t = kernel_times([CompiledKernel("gpu_never", "sig", nothing, nothing, KernelLaunch[], other)])
+        @test isempty(empty_t.rows) && GPUDiagnostics.Tables.schema(empty_t).names[end] == :block_size_launches
     end
 
     @testset "static instruction mix: classifiers, parsers, loop nest, FP64 floor" begin
