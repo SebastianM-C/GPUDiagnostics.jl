@@ -250,6 +250,7 @@ function memory_traffic(mix, ic::InstructionCounters)
 end
 
 function memory_traffic(mix, ics::AbstractVector{InstructionCounters}; kernel = nothing)
+    kernel isa AbstractString && (kernel = _ncu_plain_name(kernel))     # either page's spelling selects
     kernel === nothing || (ics = filter(ic -> _kernel_matches(kernel, ic.kernel), ics))
     isempty(ics) && throw(ArgumentError("memory_traffic: no launch of the collection" * (kernel === nothing ? "" : " has a name that matches $(repr(kernel))")))
     why = [_traffic_mismatch(mix, ic) for ic in ics]
@@ -328,6 +329,13 @@ function _traffic_weight(by::Symbol)
 end
 _traffic_weight(by) = by
 
+# One row of the measured site table: a fixed type, as the static table's.
+const _MeasuredSiteRow = @NamedTuple{site::String, file::Union{Missing, String}, line::Union{Missing, Int}, executed::Int,
+    loads::Int, stores::Int, atomics::Int, spills::Int, share::Float64, bytes::Union{Missing, Int},
+    sectors::Union{Missing, Int}, sectors_ideal::Union{Missing, Int}, excess::Union{Missing, Int},
+    local_sectors::Union{Missing, Int}, samples::Union{Missing, Int}, instructions::Int, spaces::Vector{Symbol},
+    opcodes::Vector{String}, stack::Vector{SourceFrame}}
+
 """
     memory_sites(traffic::MemoryTraffic; spaces = (:local,), by = :sectors, frame = user_frame,
                  hot_loop = false, functions = Returns(true)) -> Vector{NamedTuple}
@@ -335,7 +343,8 @@ _traffic_weight(by) = by
 The memory instructions of a measured kernel ([`memory_traffic`](@ref)) grouped by source site,
 with their measured weights. `spaces` selects by the address space the accesses had when they
 ran (a generic access is in the space it went to); `frame`, `hot_loop` and `functions` are those
-of the static method. One row per site, a Tables.jl table:
+of the static method. One row per site, a Tables.jl table whose columns do not depend on its rows
+(a field that can lack its metric is `Union{Missing, Int}`):
 
 - `site`, `file`, `line`, `stack`, `spaces`, `opcodes` as in the static table, and
   `instructions`, the static count of the site's memory instructions (those that never
@@ -390,7 +399,7 @@ function memory_sites(t::MemoryTraffic; spaces = (:local,), by = :sectors, frame
     end
     total(f, ms) = (vs = collect(skipmissing(f(m) for m in ms)); isempty(vs) ? missing : sum(vs))
     made(op) = m -> m.access.op === op ? m.accessed : 0
-    rows = map(order) do k
+    rows = convert(Vector{_MeasuredSiteRow}, map(order) do k
         ms = groups[k]
         f = frames[k]
         executed = sum(m -> m.accessed, ms)
@@ -404,8 +413,7 @@ function memory_sites(t::MemoryTraffic; spaces = (:local,), by = :sectors, frame
             local_sectors = total(m -> m.local_sectors, ms), samples = total(m -> m.samples, ms),
             instructions = length(unique!([m.access.offset for m in ms])), spaces = unique!([m.space for m in ms]),
             opcodes = unique!([m.access.opcode for m in ms]), stack = copy(first(ms).access.stack))
-    end
-    isempty(rows) && return NamedTuple[]      # a rowless table (without a schema, as the static method's)
+    end)
     sort!(rows; by = r -> (weight(r), r.executed), rev = true)
     return rows
 end

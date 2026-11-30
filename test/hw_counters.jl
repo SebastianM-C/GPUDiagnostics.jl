@@ -689,6 +689,11 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test memory_traffic(mg, [ics[1], other_name]; kernel = "gather").kernel == ics[1].kernel                 # ... a name selects
         @test memory_traffic(mg, [ics[1], other_name]; kernel = r"^another").kernel == "another_kernel(int)"
         @test_throws "matches \"nothing_like_it\"" memory_traffic(mg, ics; kernel = "nothing_like_it")
+        # one spelling of a kernel's name in both pages: the source page's `<(int)1, …>` is read as the raw page's `<1, …>`
+        @test occursin("CartesianIndices<(int)1,", read(fx("probe_source_sm90.csv"), String)) && !any(ic -> occursin("(int)", ic.kernel), ics)
+        @test Set(ic.kernel for ic in ics) == Set(h.kernel for h in hw_counter_kernels(fx("probe_raw_sm90.csv")))
+        @test memory_traffic(mg, ics; kernel = "CartesianIndices<(int)1, Tuple").kernel == memory_traffic(mg, ics; kernel = "CartesianIndices<1, Tuple").kernel == ics[1].kernel
+        @test GPUDiagnostics._ncu_plain_name("k(Val<(bool)true, (unsigned int)7, (int)-2>, f(int), (int)x)") == "k(Val<true, 7, -2>, f(int), (int)x)"
         # launches of one kernel are joined one by one and summed
         twice = memory_traffic(mg, [ics[1], ics[1]])
         @test (twice.launches, twice.executed, twice.samples) == (2, 2 * tg.executed, 2 * tg.samples) && twice.memory == map(x -> 2x, tg.memory)
@@ -719,6 +724,18 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             @test sum(a -> coalesce(a.sectors_ideal, 0), t.accesses) == total("memory_l2_theoretical_sectors_global_ideal")
             "memory_l2_theoretical_sectors_local" in h.counters &&
                 @test sum(a -> coalesce(a.local_sectors, 0), t.accesses) == total("memory_l2_theoretical_sectors_local")
+            # the flat dict carries the same totals; a kernel without a local access has 0 local sectors
+            @test t.kernel == h.kernel
+            d = diagnostics_dict(t; prefix = "k_")
+            @test d["k_traffic_kernel"] == t.kernel && d["k_traffic_launches"] == 1 && d["k_traffic_executed"] == total("smsp__inst_executed.sum")
+            @test d["k_traffic_spill_load"] + d["k_traffic_spill_store"] == total("sass__inst_executed_register_spilling")
+            @test all(c -> d["k_traffic_" * String(c)] == t.memory[c], GPUDiagnostics.TRAFFIC_CLASSES) && d["k_traffic_unclassified"] == 0
+            @test d["k_traffic_sectors_global"] == total("memory_l2_theoretical_sectors_global") &&
+                d["k_traffic_sectors_global_ideal"] == total("memory_l2_theoretical_sectors_global_ideal")
+            @test d["k_traffic_sectors_local"] == ("memory_l2_theoretical_sectors_local" in h.counters ? total("memory_l2_theoretical_sectors_local") : 0)
+            @test (d["k_traffic_sectors_local"] == 0) == (t.memory.local_load + t.memory.local_store + t.memory.local_generic_load + t.memory.local_generic_store == 0)
+            @test d["k_traffic_samples"] == t.samples && d["gpudiagnostics_schema"] == GPUDiagnostics.GPUDIAGNOSTICS_SCHEMA
+            @test all(v -> v isa Union{Int, Float64, Bool, String}, values(d))
         end
 
         # gather: global only; the x load asks for 8 times the sectors of a coalesced one
@@ -730,7 +747,10 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test (row.sectors, row.sectors_ideal) == (2 * 131_072 + 1_048_477, 3 * 131_072) && row.share ≈ 98_304 / 819_200
         @test row.bytes == 3 * 1_048_576 * 4 && row.instructions == 3 && ismissing(row.local_sectors)
         @test row.excess == 1_048_477 - 131_072
-        @test memory_sites(tg) == NamedTuple[] && isequal(memory_sites(tg; spaces = :global), memory_sites(tg; spaces = (:global,)))   # nothing local
+        none = memory_sites(tg)                                                                                                  # nothing local: no rows, the same columns
+        @test isempty(none) && eltype(none) === eltype(memory_sites(tg; spaces = :global)) && isconcretetype(eltype(none))
+        @test GPUDiagnostics.Tables.schema(none).names == fieldnames(eltype(none)) && :local_sectors in fieldnames(eltype(none))
+        @test isequal(memory_sites(tg; spaces = :global), memory_sites(tg; spaces = (:global,)))
         @test row.stack == tg.accesses[1].access.stack && row.stack !== tg.accesses[1].access.stack                              # a copy
 
         # spill: every local access is a tagged spill, and their executed count is the spill counter
@@ -778,6 +798,8 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         tb = memory_traffic(mc, bare)
         @test [r.executed for r in memory_sites(tb; spaces = (:local, :global), functions = !is_exception_helper)] == [36_864, 2_048, 2_048]
         @test all(r -> ismissing(r.sectors) && ismissing(r.bytes) && ismissing(r.samples), memory_sites(tb; spaces = (:local, :global)))
+        db = diagnostics_dict(tb)                                    # ... and the dict leaves out what it cannot total
+        @test !haskey(db, "traffic_sectors_global") && !haskey(db, "traffic_sectors_local") && !haskey(db, "traffic_samples") && db["traffic_executed"] == tb.executed
         @test ismissing(tb.samples) && all(o -> [r.executed for r in memory_sites(tb; spaces = (:local, :global), functions = !is_exception_helper, by = o)] ==
             [36_864, 2_048, 2_048], TRAFFIC_ORDERS)
     end

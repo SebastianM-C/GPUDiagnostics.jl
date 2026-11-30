@@ -84,6 +84,11 @@ function hw_counter_source_command(path::AbstractString; name::Union{Nothing, Ab
     return `$executable --import $report --page source --print-source sass --csv --log-file $output`
 end
 
+# The source page writes an integer or boolean template argument with its type as a cast
+# (`CartesianIndices<(int)3, …>`), the raw page without (`CartesianIndices<3, …>`). Kernel names are
+# kept in the raw page's spelling, so one name selects the same kernel in the results of both.
+_ncu_plain_name(name::AbstractString) = replace(name, r"\((?:(?:un)?signed )?(?:int|long long|long|short|char|bool)\)(?=-?\d|true\b|false\b)" => "")
+
 # The report of a collection: `<name>.ncu-rep` or, from newer Nsight Compute versions, `<name>.ncu-repz`.
 function _ncu_report(dir::AbstractString, name::AbstractString)
     found = filter(isfile, [joinpath(dir, name * ext) for ext in (".ncu-rep", ".ncu-repz")])
@@ -136,7 +141,7 @@ function _read_source_page(path::AbstractString)
         if f[1] == "Kernel Name"
             kernel === nothing || throw(ArgumentError("$(at(n)): the kernel block before this one has no column header"))
             length(f) >= 2 && !isempty(strip(f[2])) || throw(ArgumentError("$(at(n)): a kernel block without a name"))
-            kernel = f[2]
+            kernel = _ncu_plain_name(f[2])
             header = nothing
         elseif f[1] == "Address"
             kernel === nothing && throw(ArgumentError("$(at(n)): a column header without a kernel name before it"))

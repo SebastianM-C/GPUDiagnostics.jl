@@ -1061,7 +1061,9 @@ end
         # the site table: one space as a symbol, a rowless table when nothing matches, rows that own their stack
         @test memory_sites(pr; spaces = :global) == memory_sites(pr; spaces = (:global,))
         nothing_shared = memory_sites(pr; spaces = :shared)
-        @test isempty(nothing_shared) && nothing_shared isa Vector{NamedTuple} && GPUDiagnostics.Tables.istable(nothing_shared)
+        @test isempty(nothing_shared) && GPUDiagnostics.Tables.istable(nothing_shared)
+        @test eltype(nothing_shared) === eltype(memory_sites(pr)) && isconcretetype(eltype(nothing_shared))        # the columns of a table with rows
+        @test GPUDiagnostics.Tables.schema(nothing_shared).names == fieldnames(eltype(nothing_shared)) && :spills in fieldnames(eltype(nothing_shared))
         empty!(first(memory_sites(pr)).stack)
         @test !isempty(first(memory_sites(pr)).stack) && pr.line_info
 

@@ -459,7 +459,8 @@ family or from `device_overrides`: `"sq_cycle_unit"` (4 on CDNA, 1 on RDNA) and 
 (shader engines on CDNA, WGPs on RDNA). Fixture-validated on gfx942; the RDNA entries follow AMD's
 `counter_defs.yaml` and a W7900 collection. Use actual known device properties for overrides.
 
-Binary `.ncu-rep` input requires an explicit export using the system tool:
+Binary report input (`<name>.ncu-rep`, or `<name>.ncu-repz` from Nsight Compute 2026.3.1) requires an
+explicit export using the system tool; pass the file the collection wrote:
 
 ```julia
 run(hw_counter_export_command("cell.ncu-rep"; output = "cell_ncu.csv"))

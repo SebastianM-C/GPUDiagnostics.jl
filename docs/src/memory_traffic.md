@@ -195,7 +195,10 @@ launches whose code passes, which avoids matching names: the profiler prints a d
 signature, a recorded kernel has a Julia name. Two specializations of one kernel can have the
 same shape: when they differ in a constant the join takes the one whose every operand matches;
 when they are the same code instruction for instruction it cannot choose, and
-`memory_traffic(m, ics; kernel = "…")` selects by a part of the profiler's name. Each launch is
+`memory_traffic(m, ics; kernel = "…")` selects by a part of the profiler's name. That name is
+spelled as in the other counter results (`hw_counter_by_kernel`, `hw_counter_kernels`): the
+source page writes an integer template argument as `<(int)3, …>` where the raw page writes
+`<3, …>`, and the reader keeps the second form, so a name taken from either selects here. Each launch is
 joined on its own and the
 launches are summed afterwards, because what an instruction did is a fact of one launch: whether
 any thread took its predicate, and where a generic access went.
@@ -231,6 +234,12 @@ together; `:excess` by the sectors beyond the ideal number; `:executed`, `:bytes
 or a function of a row. The sector counts are the tool's theoretical ones, what the accesses
 address: they rank demand. Whether that demand is what limits the kernel is a question for the
 cache hit rate (the `:l2` preset) and the throughputs (`:limiter`) of the same kernel.
+
+For a run manifest, `diagnostics_dict(t; prefix = "kernel_")` gives the totals of a
+`MemoryTraffic` as flat keys: `traffic_<class>` for every class, `traffic_executed`,
+`traffic_launches`, `traffic_samples`, `traffic_unclassified` and the sectors per address space
+(`traffic_sectors_global`, `traffic_sectors_global_ideal`, `traffic_sectors_local`; a total is
+left out when an access that went to that space lacks the value).
 
 ### What the calibration kernels show
 
@@ -279,6 +288,13 @@ contiguous run for a warp, and 16 equally likely offsets spread a warp's 64-bit 
   particle-in-cell code took 5 minutes to collect on the first configuration and 30 on the
   second, against a fraction of a second unprofiled. Profile one step in a window, and raise
   `timeout_s` of [`hw_counter_command`](@ref) (600 s by default) for it.
+  Kernel replay, the default, saves the memory a kernel can access before the first pass and
+  restores what it writes before each later one, and NVIDIA's
+  [profiling guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html) says the
+  time for that grows with the memory a kernel accesses, "especially written". A step that
+  works on gigabytes of state pays that at every launch. `replay_mode = :application` runs the
+  whole workload once per pass instead and saves nothing, which needs a workload that launches
+  the same kernels in the same order every time; it has not been tried with this preset.
   In kernels that scatter with atomics onto a shared grid, the executed instructions summed
   over the per-instruction pass and the kernel-level `smsp__inst_executed` differed by up to 1
   in 100,000, in either direction, while the memory classes and the sectors were equal. The

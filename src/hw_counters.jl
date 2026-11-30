@@ -333,7 +333,8 @@ end
 
 """    hw_counter_export_command(report; output, executable = "ncu") -> Cmd
 
-Explicitly export a `.ncu-rep` to raw CSV with the system tool. This returns a command;
+Explicitly export a report (`.ncu-rep`, or `.ncu-repz` as Nsight Compute 2026.3.1 writes it) to
+raw CSV with the system tool. This returns a command;
 [`hw_counters`](@ref) itself never invokes external software. Output is overwritten by ncu.
 """
 function hw_counter_export_command(report::AbstractString; output::AbstractString, executable::AbstractString = "ncu")

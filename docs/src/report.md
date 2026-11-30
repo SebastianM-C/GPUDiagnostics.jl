@@ -11,7 +11,12 @@ using DataFrames; DataFrame(telem)  # GPUTelemetry is a Tables.jl column table
 `diagnostics_dict` gives a flat `Dict{String, Any}` of TOML-safe scalars under stable keys: keys are
 additive within a schema version, a value the backend could not report is omitted rather than written as a
 sentinel, and every dict carries `gpudiagnostics_schema`. The IR counts are a separate dict so the
-`kernel_mix_` and `kernel_ir_` families stay apart.
+`kernel_mix_` and `kernel_ir_` families stay apart. The dict of a measured `MemoryTraffic` names its keys
+`traffic_…`, so it can share a prefix with the static mix of the same kernel.
+
+`memory_sites` returns a vector of named tuples, which is a Tables.jl row table. Its row type is fixed, so a
+table without rows still has its columns (`DataFrame(memory_sites(m; spaces = :shared))` is an empty frame
+with the right names).
 
 Schema 2 (package 0.3) replaces the AMD-only counter keys with `raw_` and `derived_`
 summary keys. Other result layouts are unchanged. See [counter migration](hw_counters.md).
