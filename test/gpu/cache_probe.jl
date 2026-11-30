@@ -47,10 +47,11 @@ end
     i = @index(Global, Linear)
     @inbounds out[i] = cache_gload(reinterpret(Core.LLVMPtr{Float32, 0}, pointer(x)), Int32(i))
 end
-# warps 2k and 2k + 1 store the same 32 Float32: every sector is requested twice
+# warps 2k and 2k + 1 write alternate words of the same 64: lane l of the first writes word 2l, lane l of the second
+# word 2l + 1. Every sector is written by two requests, each to half of its words, and no word is written twice.
 @kernel function cache_pair_store!(out, @Const(x))
     i = @index(Global, Linear)
-    @inbounds out[(((i - 1) >> 6) << 5) + ((i - 1) & 31) + 1] = x[i]
+    @inbounds out[64 * ((i - 1) >> 6) + 2 * ((i - 1) & 31) + (((i - 1) >> 5) & 1) + 1] = x[i]
 end
 
 """
@@ -66,7 +67,7 @@ function cache_launches(backend; N = 2^20, M = 2^16, niter = Int32(16))
     t = Adapt.adapt(backend, rand(Float32, 1024)); outt = Adapt.adapt(backend, zeros(Float32, 2N))
     xp = Adapt.adapt(backend, rand(Float32, M)); outp = similar(xp); idxp = Adapt.adapt(backend, rand(Int32(0):Int32(63), M))
     acc = Adapt.adapt(backend, zeros(Float32, N)); outa = similar(acc)
-    xg = Adapt.adapt(backend, rand(Float32, N)); outg = similar(xg); outs = Adapt.adapt(backend, zeros(Float32, N ÷ 2))
+    xg = Adapt.adapt(backend, rand(Float32, N)); outg = similar(xg); outs = Adapt.adapt(backend, zeros(Float32, N))
     return [
         "cache_stream" => () -> cache_stream!(backend, 256)(out, x; ndrange = N),
         "cache_table" => () -> cache_table!(backend, 256)(outt, t, 1023; ndrange = 2N),
@@ -114,4 +115,6 @@ abspath(PROGRAM_FILE) == (@__FILE__) && cache_probe_main()
 #               received by L2 (atomics check 0)
 #   atom        the same with the old value stored: 131072 atomic and 131072 store sectors, both checks 0
 #   generic     a generic load (SASS LD) that goes to global memory: in the global-load class, 131072 sectors
-#   pair_store  every sector stored by two warps: 131072 requested; L2 receives at most that (stores check <= 0)
+#   pair_store  (after the first capture: the kernel was changed so that no word is written twice) two warps each
+#               write half of the words of the same 8 sectors: 8 sectors per warp requested, 262144 in all, of which
+#               131072 are distinct; L2 receives between the two (stores check <= 0)

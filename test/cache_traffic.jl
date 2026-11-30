@@ -48,13 +48,13 @@ number(s) = parse(Int, replace(s, "," => ""))
         @test s.dram_read_bytes == 4_196_864 && s.dram_write_bytes == 0     # x read once from empty caches; the stores stay in L2
         # the table: L1 serves most of it; L2 reads fewer sectors than L1 missed (the H100's L2 request coalescer)
         t = views["table"]
-        @test (requested(t, :global_load), l1_hits(t, :global_load), t.l2_read_sectors, t.checks.loads) == (8wN, 245_248, 8_064, -8_832)
-        @test t.dram_read_bytes == 7_168
-        # the private array: local loads mostly hit L1, and the chain is exact here
+        @test (requested(t, :global_load), l1_hits(t, :global_load), t.l2_read_sectors, t.checks.loads) == (8wN, 245_248, 7_312, -9_584)
+        @test t.dram_read_bytes == 6_912
+        # the private array: local loads mostly hit L1; L2 read one sector fewer than L1 missed in this capture
         p = views["private"]
-        @test (requested(p, :local_load), l1_hits(p, :local_load), requested(p, :local_store)) == (993_248, 936_061, 524_288)
-        @test (requested(p, :global_load), requested(p, :global_store), p.l2_read_sectors, p.l2_write_sectors) == (16_384, 8_192, 73_571, 532_480)
-        @test p.checks == (; loads = 0, stores = 0, atomics = 0)
+        @test (requested(p, :local_load), l1_hits(p, :local_load), requested(p, :local_store)) == (993_248, 935_144, 524_288)
+        @test (requested(p, :global_load), requested(p, :global_store), p.l2_read_sectors, p.l2_write_sectors) == (16_384, 8_192, 74_487, 532_480)
+        @test p.checks == (; loads = -1, stores = 0, atomics = 0)
         # a reduction (RED) and an atomic with return (ATOMG): the global-atomic class, received by L2 one for one
         r, a = views["red"], views["atom"]
         @test any(m -> startswith(m.access.opcode, "RED") && m.space === :global && m.access.op === :atomic, traffic["red"].accesses)
@@ -65,7 +65,7 @@ number(s) = parse(Int, replace(s, "," => ""))
         @test requested(views["generic"], :global_load) == 4wN && views["generic"].checks.loads == 0
         # every sector stored by two warps: L2 receives fewer write sectors than requested, never more
         ps = views["pair_store"]
-        @test (requested(ps, :global_store), ps.l2_write_sectors, ps.checks.stores) == (4wN, 127_832, -3_240)
+        @test (requested(ps, :global_store), ps.l2_write_sectors, ps.checks.stores) == (8wN, 238_116, -24_028)
         @test all(v -> v.checks.loads <= 0 && v.checks.stores <= 0 && v.checks.atomics == 0, values(views))
     end
 
@@ -88,7 +88,7 @@ number(s) = parse(Int, replace(s, "," => ""))
             "l2_read_sectors", "l2_write_sectors", "l2_atomic_sectors", "dram_read_bytes", "dram_write_bytes",
             "check_loads", "check_stores", "check_atomics"]
         @test sort!(collect(keys(d))) == sort!(["gpudiagnostics_schema"; ["k_caches_" * s for s in stems]])     # exactly the documented keys
-        @test d["k_caches_requested_local_load"] == 993_248 && d["k_caches_l1_hits_local_load"] == 936_061 && d["k_caches_check_loads"] == 0
+        @test d["k_caches_requested_local_load"] == 993_248 && d["k_caches_l1_hits_local_load"] == 935_144 && d["k_caches_check_loads"] == -1
         @test d["k_caches_replay_mode"] == "kernel" && d["k_caches_kernel"] == views["private"].kernel
         @test all(v -> v isa Union{Int, String}, values(d))
         db = diagnostics_dict(bare)
@@ -155,8 +155,8 @@ number(s) = parse(Int, replace(s, "," => ""))
         end
         # a deficit is no warning: stores that share sectors reach L2 as fewer writes
         @test_logs cache_traffic(raw["cache_pair_store"]; traffic = traffic["pair_store"])
-        @test occursin("L2 writes 3,240 below requested (131,072)", text(views["pair_store"]))
-        @test occursin("L2 reads 8,832 below requested − L1 hits (16,896)", text(views["table"]))
+        @test occursin("L2 writes 24,028 below requested (262,144)", text(views["pair_store"]))
+        @test occursin("L2 reads 9,584 below requested − L1 hits (16,896)", text(views["table"]))
     end
 
     @testset "the three cache states of a collection" begin

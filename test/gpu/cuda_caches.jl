@@ -106,9 +106,10 @@ _cache_command(pid) = (f = "/proc/$pid/comm"; isfile(f) ? strip(read(f, String))
             # the generic load went to global memory: global-load class
             g = views["cache_generic"]
             @test req(g, :global_load) == 4wN && any(m -> m.access.space === :generic && m.space === :global && m.access.op === :load, traffic["cache_generic"].accesses)
-            # stores requested twice: L2 receives at most that
+            # two warps write the two halves of each of 4wN sectors, 8wN requested: L2 receives at least the distinct sectors,
+            # at most the requested ones
             ps = views["cache_pair_store"]
-            @test req(ps, :global_store) == 4wN && ps.l2_write_sectors <= 4wN
+            @test req(ps, :global_store) == 8wN && 4wN <= ps.l2_write_sectors <= 8wN
             # the report layer
             d = diagnostics_dict(s; prefix = "k_")
             @test d["k_caches_requested_global_load"] == 4wN && d["k_caches_check_loads"] == 0 && d["k_caches_cache_control"] == "all"
