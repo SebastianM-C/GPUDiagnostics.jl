@@ -335,8 +335,9 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         end
         @test occursin("FOUR counters", COUNTER_SETS[:amd][:l2].notes) && occursin("per-WAVE", COUNTER_SETS[:amd][:issue].notes)
         @test occursin("EVENT counts", COUNTER_SETS[:amd][:memory].notes) && occursin("per-THREAD", COUNTER_SETS[:nvidia][:fp64].notes)
-        # NVIDIA's L2 ratio is over every lookup, write lookups counted as hits: the note must not sell it as a read hit rate
-        @test occursin("Write lookups count as hits", COUNTER_SETS[:nvidia][:l2].notes) && occursin("not a read hit rate", COUNTER_SETS[:nvidia][:l2].notes)
+        # NVIDIA's L2 ratio is over every lookup, and write lookups were reported as hits: the note must not sell it as a
+        # read hit rate, and must say what it does not explain
+        @test occursin("write lookups were reported as hits", COUNTER_SETS[:nvidia][:l2].notes) && occursin("not explained", COUNTER_SETS[:nvidia][:l2].notes) && occursin("not a read hit rate", COUNTER_SETS[:nvidia][:l2].notes)
     end
 
     @testset "ncu sections, window, stall and limiter presets" begin
@@ -365,10 +366,18 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         pmc = amd[(findfirst(==("--pmc"), amd) + 1):(findfirst(==("--output-format"), amd) - 1)]
         @test pmc == unique([COUNTER_SETS[:amd][:issue].metrics; COUNTER_SETS[:amd][:l2].metrics])                # on both vendors' collectors
         @test_throws "unknown amd counter set :caches" hw_counter_command(RocprofV3(), `true`; dir = "o", name = "p", set = (:issue, :caches))
-        # the readers keep a combination as one provenance string
+        # the readers keep a combination as one provenance string, named as the command collects it: each preset once,
+        # each one the vendor has, in the order given
         @test GPUDiagnostics._counter_provenance(Dict("counter_set" => (:traffic, :caches)))["counter_set"] == "traffic+caches"
         @test GPUDiagnostics._counter_provenance(Dict("counter_set" => :traffic))["counter_set"] == "traffic"
+        @test GPUDiagnostics._counter_provenance(Dict("counter_set" => (:traffic, :traffic, :caches)); vendor = :nvidia)["counter_set"] == "traffic+caches"
+        @test_throws "unknown nvidia counter set :nope" GPUDiagnostics._counter_provenance(Dict("counter_set" => [:traffic, :nope]); vendor = :nvidia)
+        @test_throws "unknown amd counter set :caches" GPUDiagnostics._counter_provenance(Dict("counter_set" => (:issue, :caches)); vendor = :amd)
+        @test_throws ArgumentError GPUDiagnostics._counter_provenance(Dict("counter_set" => ("traffic+caches",)))   # several are Symbols
         @test_throws ArgumentError GPUDiagnostics._counter_provenance(Dict("cache_control" => (:all, :none)))   # only counter_set takes several
+        # one preset passes its metric vector through as it is (no deduplication), as before several could be given
+        @test GPUDiagnostics._preset_metrics(:nvidia, :traffic) === COUNTER_SETS[:nvidia][:traffic].metrics
+        @test GPUDiagnostics._preset_metrics(:nvidia, (:traffic, :traffic)) == COUNTER_SETS[:nvidia][:traffic].metrics
         # the :caches preset: L1 load hits per space, L2 sectors from L1 per operation, DRAM bytes per direction
         ca = COUNTER_SETS[:nvidia][:caches]
         @test ca.metrics == ["gpu__time_duration.sum"; GPUDiagnostics._NCU_CACHES] && length(GPUDiagnostics._NCU_CACHES) == 8
@@ -755,11 +764,26 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test GPUDiagnostics._ncu_plain_name("k(Val<(bool)true, (unsigned int)7, (int)-2>, f(int), (int)x)") == "k(Val<true, (unsigned int)7, -2>, f(int), (int)x)"
         @test memory_traffic(mg, ics; kernel = r"CartesianIndices<1, Tuple").kernel == ics[1].kernel
         @test_throws "has a name that matches" memory_traffic(mg, ics; kernel = r"CartesianIndices<\(int\)1, Tuple")
-        # launches of one kernel are joined one by one and summed
-        twice = memory_traffic(mg, [ics[1], ics[1]])
+        # launches of one kernel are joined one by one and summed (the second launch: the same counts, its own ordinal)
+        g1 = ics[1]
+        second = InstructionCounters(g1.kernel, 1, g1.offsets, g1.instructions, g1.counters, g1.values, g1.labels, [2])
+        twice = memory_traffic(mg, [g1, second])
         @test (twice.launches, twice.executed, twice.samples) == (2, 2 * tg.executed, 2 * tg.samples) && twice.memory == map(x -> 2x, tg.memory)
-        # the launches joined: the ordinals of the inputs; unknown when one input does not know its own
-        @test (tg.ordinals, twice.ordinals) == ([1], [1, 1]) && isempty(memory_traffic(mg, [ics[1], other_name]; kernel = r"^another").ordinals)
+        # the launches joined: the ordinals of the inputs; unknown when one input does not know its own, alone or in a sum
+        @test (tg.ordinals, twice.ordinals) == ([1], [1, 2]) && isempty(memory_traffic(mg, [ics[1], other_name]; kernel = r"^another").ordinals)
+        unknown = InstructionCounters(g1.kernel, 1, g1.offsets, g1.instructions, g1.counters, g1.values, g1.labels)    # 0.8.0's constructor
+        mixed = memory_traffic(mg, [g1, unknown])
+        @test mixed.launches == 2 && isempty(mixed.ordinals)
+        # the same launch twice is refused; ordinals enter checked: positive, each once, one per launch (or none)
+        @test_throws "launch 1 of gpu_traffic_gather_ is given more than once" memory_traffic(mg, [g1, g1])
+        for (o, launches) in (([0], 1), ([-1], 1), ([1, 1], 2), ([1], 2), ([1, 2], 1))
+            @test_throws ArgumentError InstructionCounters(g1.kernel, launches, g1.offsets, g1.instructions, g1.counters, g1.values, g1.labels, o)
+            @test_throws ArgumentError MemoryTraffic(tg.kernel, launches, tg.executed, tg.samples, tg.accesses, tg.memory, tg.unclassified, tg.line_info, o)
+        end
+        o = [1]
+        kept = MemoryTraffic(tg.kernel, 1, tg.executed, tg.samples, tg.accesses, tg.memory, tg.unclassified, tg.line_info, o)
+        o[1] = 7
+        @test kept.ordinals == [1]                                      # a copy: the caller's vector does not change it
         old = MemoryTraffic(tg.kernel, tg.launches, tg.executed, tg.samples, tg.accesses, tg.memory, tg.unclassified, tg.line_info)
         @test isempty(old.ordinals) && old.memory == tg.memory          # 0.8.0's constructor still builds one
         @test [(a.executed, a.accessed, a.sectors, a.bytes) for a in twice.accesses] == [(2a.executed, 2a.accessed, 2a.sectors, 2a.bytes) for a in tg.accesses]

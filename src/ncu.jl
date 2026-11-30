@@ -170,14 +170,18 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "active-cycle fraction of its sustained peak (sm__pipe_fp64_cycles_active…pct_of_peak_sustained_active " *
         "→ nvidia_fp64_pipe_peak_fraction), the question 'is the FP64 pipe the wall': a kernel at 88 % " *
         "pipe fraction gained only 7–9 % from removing integer work. Three to four replay passes on sm_120.",
-    :l2 => "lts__t_sector_hit_rate.pct (nvidia_l2_sector_hit_rate), Nsight Compute's \"proportion of L2 sector " *
-        "lookups that hit\": hits over ALL L2 sector lookups, of every source (L1, and on parts with two L2 " *
-        "partitions the fabric between them, which looks a crossing sector up a second time) and every operation. " *
-        "Write lookups count as hits, so this is not a read hit rate: a kernel that streams 128 MiB of Float64 " *
-        "through, every read a miss, gave 50.67 % on an H100 NVL (Nsight Compute 2026.1.0) and 62.06 % on an A100 " *
-        "PCIe (2026.3.1; there over a third of the hits came from lookups that were neither reads nor writes, which were " *
-        "not identified), and values above 100 % were seen (up to 121.3 %: hits and lookups counted in different " *
-        "replay passes). Use it to compare launches of one kernel, not as the share of reads served by L2; what L2 " *
+    :l2 => "lts__t_sector_hit_rate.pct (nvidia_l2_sector_hit_rate), which ncu --query-metrics describes as the " *
+        "\"proportion of L2 sector lookups that hit\": its lookups are all of L2's, of every source and operation. " *
+        "Measured, not NVIDIA's definition: write lookups were reported as hits, so it is not a read hit rate. A kernel " *
+        "streaming 128 MiB of Float64 through, its 4,194,304 read sectors from L1 all L2 misses, gave 50.67 % on an H100 " *
+        "NVL (Nsight Compute 2026.1.0: 6,496,926 hits in 12,822,436 lookups; reads 868 hits in 6,290,873, writes 6,303,516 " *
+        "in 6,294,740) and 62.06 % on an A100 PCIe (2026.3.1: 10,231,058 in 16,484,449; reads 1,049 in 6,296,956, writes " *
+        "6,298,131 in 6,288,349; the other 3,899,144 lookups, with 3,931,878 hits, are none of read, write, atomic or " *
+        "reduction and are not explained). It also exceeded 100 % (100.5 % and 121.3 % for 4 and 8 MiB fills on the A100), " *
+        "which is not explained; the Profiling Guide (Range and Precision) says \"A metric such as hit rate (hits / " *
+        "queries) can have significant error if hits and queries are collected on different passes and the kernel does " *
+        "not saturate the GPU to reach a steady state (generally > 20 µs)\". The runs are in the docs (Reading the " *
+        "counters, item 9). Use it to compare launches of one kernel, not as the share of reads served by L2; what L2 " *
         "received from L1 and what DRAM moved per direction is the :caches preset, read with cache_traffic. " *
         "Sectors are not AMD's TCC requests, so the two hit rates have different denominators and are " *
         "not directly comparable. Three replay passes on sm_120.",
@@ -213,21 +217,22 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "execution, whatever its predicate. The duration is the profiler's measurement under its own " *
         "conditions, not a benchmark.",
     :caches => "What the caches did with the memory traffic, per kernel, read with cache_traffic: the sectors of " *
-        "global and of local loads that hit in L1 (l1tex__t_sectors_pipe_lsu_mem_{global,local}_op_ld_lookup_hit), the " *
-        "32 B sectors the L2 received from L1 for reads, writes, atomics and reductions " *
-        "(lts__t_sectors_srcunit_tex_op_{read,write,atom,red}) and the bytes DRAM read and wrote (dram__bytes_read / " *
-        "_write, whose sum is the :memory preset's dram__bytes). Collect it together with :traffic, " *
-        "set = (:traffic, :caches): the per-instruction page gives the sectors each class requested, and cache_traffic " *
-        "holds the two pages against each other. Left out because they do not count what their names suggest, as " *
-        "kernels with known answers showed: L2 hits and misses (a miss counts the sectors the miss fetched, at the " *
-        "context's L2 fetch granularity, and write lookups count as hits), the L2 counters of all sources (a sector " *
-        "crossing between the two L2 partitions is counted twice) and L1 store and atomic hits (L1 passes every store " *
-        "sector on to L2). DRAM bytes are what moved during the launch: reads can exceed the sectors L2 was asked for " *
-        "(the fetch granularity), and writes are not the launch's own stores. Under kernel replay with " *
-        "cache_control = :none the passes start from different cache states; collect with :all (the kernel alone, " *
-        "from empty caches) or with replay_mode = :application and :none (the kernel inside its step). One replay pass " *
-        "alone and five with :traffic (as many as :traffic alone) on sm_90 with ncu 2026.1.0 and 2026.3.1, three and six " *
-        "on sm_80 with 2026.3.1.",
+        "global and of local LSU loads that hit in L1 (l1tex__t_sectors_pipe_lsu_mem_{global,local}_op_ld_lookup_hit), the " *
+        "32 B sectors the L2 received from the L1TEX unit for reads, writes, atomics and reductions " *
+        "(lts__t_sectors_srcunit_tex_op_{read,write,atom,red}) and the bytes DRAM read and wrote while the launch ran " *
+        "(dram__bytes_read / _write; their sum equalled the :memory preset's dram__bytes in the launches compared). " *
+        "Collect it together with :traffic, set = (:traffic, :caches): the per-instruction page gives the sectors each " *
+        "class requested, and cache_traffic holds the two pages against a model of one flow; a value outside it is " *
+        "inconsistent with the model and does not tell why. Left out because, on kernels with known answers, they did " *
+        "not count what the view needs: L2 hits and misses (on the A100 the misses grew with the L2 fetch granularity " *
+        "limit and exceeded the lookups; write lookups were reported as hits), the L2 counters of all sources (they " *
+        "include the fabric between the two L2 partitions) and L1 store and atomic hits (every store sector reached L2 " *
+        "whatever its L1 hit). DRAM reads exceeded the sectors L2 was asked for in spaced reads, and DRAM writes are not " *
+        "the launch's own stores. Under kernel replay with cache_control = :none and several passes, the passes can have " *
+        "started from different cache states (one pass saves and restores nothing); collect with :all (the kernel " *
+        "alone, from empty caches) or with replay_mode = :application and :none (the kernel inside its step). One replay " *
+        "pass alone and five with :traffic (as many as :traffic alone) on sm_90 with ncu 2026.1.0 and 2026.3.1, three " *
+        "and six on sm_80 with 2026.3.1.",
     :limiter => "What limits the kernel: speed of light (sm__throughput, gpu__compute_memory_throughput and " *
         "gpu__dram_throughput as fractions of their sustained peak over the elapsed cycles → " *
         "nvidia_sm_throughput, nvidia_memory_throughput, nvidia_dram_throughput), achieved and theoretical " *

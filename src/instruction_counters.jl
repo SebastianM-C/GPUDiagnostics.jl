@@ -40,12 +40,15 @@ Nsight Compute's source page. Fields:
   per instruction, empty where the tool printed none;
 - `ordinals` — which launches these are: the position of each among the export's blocks of the
   same kernel name (1 for the first launch of that name, 2 for the second, …), one entry per
-  summed launch. The source page has no launch ID; the raw page of the same collection lists that
-  name's launches in the same order (by ID), so the ordinals find the kernel-level counters of
-  the same launches there ([`cache_traffic`](@ref) does). Empty when not known (an entry built with the seven-argument
-  constructor of 0.8.0).
+  summed launch, positive and distinct (the constructor checks: an `ArgumentError` otherwise).
+  The source page has no launch ID; [`cache_traffic`](@ref) assumes the raw page of the same
+  collection lists that name's launches in the same order, by ID, to find their kernel-level
+  counters (see there for what that rests on). Empty when not known (an entry built with the
+  seven-argument constructor of 0.8.0).
 
-`ic[name]` is the column of a numeric metric or the vector of a label.
+`ic[name]` is the column of a numeric metric or the vector of a label. The layout changed after
+0.8.0 (the `ordinals` field): an `InstructionCounters` serialized by 0.8.0 cannot be read back
+by this version.
 """
 struct InstructionCounters
     kernel::String
@@ -56,6 +59,17 @@ struct InstructionCounters
     values::Matrix{Union{Missing, Float64}}
     labels::Dict{String, Vector{String}}
     ordinals::Vector{Int}
+    InstructionCounters(kernel, launches, offsets, instructions, counters, values, labels, ordinals) =
+        new(kernel, launches, offsets, instructions, counters, values, labels, _check_ordinals(ordinals, launches, "InstructionCounters"))
+end
+# Launch ordinals as they enter a result: positions from 1, each once, one per summed launch; or none (not known).
+function _check_ordinals(ordinals, launches::Integer, what::AbstractString)
+    o = collect(Int, ordinals)        # a copy: the caller's vector cannot change the result afterwards
+    isempty(o) && return o
+    all(>(0), o) || throw(ArgumentError("$what: launch ordinals are positions from 1, got $o"))
+    allunique(o) || throw(ArgumentError("$what: launch ordinal $(first(filter(x -> count(==(x), o) > 1, o))) appears twice in $o"))
+    length(o) == launches || throw(ArgumentError("$what: $(length(o)) launch ordinals for $launches launches"))
+    return o
 end
 # 0.8.0's constructor: the launches it holds are not known
 InstructionCounters(kernel, launches, offsets, instructions, counters, values, labels) =

@@ -98,9 +98,12 @@ memory accesses and the classes have no place for, such as an opcode outside the
 table: 0 when there is none, `missing` when the collection has neither `memory_type` nor
 `memory_access_type` to tell), `line_info`, and `ordinals`: which launches of the kernel were
 joined, as positions among the source page's launches of that kernel name
-([`InstructionCounters`](@ref)`.ordinals`), in increasing order; empty when an input did not
-record them (an `InstructionCounters` built with 0.8.0's constructor, or a `MemoryTraffic`
-built with its eight-argument one). [`memory_sites`](@ref) groups it by source line.
+([`InstructionCounters`](@ref)`.ordinals`), in increasing order, one per launch and each once
+(the constructor checks); empty when an input did not record them (an `InstructionCounters`
+built with 0.8.0's constructor, or a `MemoryTraffic` built with its eight-argument one), and
+then also for a sum of launches of which only some record them. [`memory_sites`](@ref) groups
+it by source line. The layout changed after 0.8.0 (the `ordinals` field): a `MemoryTraffic`
+serialized by 0.8.0 cannot be read back by this version.
 """
 struct MemoryTraffic
     kernel::String
@@ -112,6 +115,8 @@ struct MemoryTraffic
     unclassified::Union{Missing, Int}
     line_info::Bool
     ordinals::Vector{Int}
+    MemoryTraffic(kernel, launches, executed, samples, accesses, memory, unclassified, line_info, ordinals) =
+        new(kernel, launches, executed, samples, accesses, memory, unclassified, line_info, _check_ordinals(ordinals, launches, "MemoryTraffic"))
 end
 # 0.8.0's constructor: which launches were joined is not known
 MemoryTraffic(kernel, launches, executed, samples, accesses, memory, unclassified, line_info) =
@@ -283,6 +288,9 @@ function memory_traffic(mix, ics::AbstractVector{InstructionCounters}; kernel = 
     names = unique!([ics[i].kernel for i in hits])
     length(names) == 1 || throw(ArgumentError("memory_traffic: $(length(names)) kernels of the collection have this code and it does " *
         "not tell them apart: $(join(_where_names_differ(names), ", ")). Select one with `kernel` (a substring or a Regex of its name)"))
+    given = reduce(vcat, (ics[i].ordinals for i in hits))
+    allunique(given) || throw(ArgumentError("memory_traffic: launch $(first(filter(x -> count(==(x), given) > 1, given))) of " *
+        "$(first(split(only(names), '('))) is given more than once"))
     return _sum_traffic([memory_traffic(mix, ics[i]) for i in hits])
 end
 

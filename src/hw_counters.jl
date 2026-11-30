@@ -146,8 +146,10 @@ several as a tuple or vector, `set = (:traffic, :caches)`, collected in one run 
 their metrics; a name the vendor has no preset for is an `ArgumentError`. One run of several presets
 describes the same launches, and costs fewer replay passes than separate runs where the tool can
 group their counters: `(:traffic, :caches)` took five passes per launch on sm_90 with Nsight Compute
-2026.1.0 and 2026.3.1, as many as `:traffic` alone, and six on sm_80 with 2026.3.1. On AMD the hardware block limits of
-each preset add up, and a union beyond them aborts rocprofv3 (see the `:l2` notes). Record the
+2026.1.0 and 2026.3.1, as many as `:traffic` alone, and six on sm_80 with 2026.3.1. On AMD the union goes to rocprofv3 as one
+`--pmc` group, which this package does not check against the hardware's counter limits: on gfx942 with
+rocprofv3 1.1.0 a fifth TCC counter in one group aborted it (see the `:l2` notes); no AMD combination has
+been run. Record the
 combination in the readers' `provenance` as `counter_set = (:traffic, :caches)`, kept as
 `"traffic+caches"`. `metrics` overrides the presets. `executable` overrides the tool location. A finite timeout
 uses the external `timeout` utility; `nothing` disables it. The backend extension selects
@@ -216,15 +218,25 @@ function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{
 end
 # The metrics of one preset, or the union of several (`(:traffic, :caches)`) in the order given.
 function _preset_metrics(vendor, set)
+    presets = _preset_names(vendor, set)
+    # one preset: its metric vector as it is, as before several could be given
+    length(presets) == 1 && set isa Symbol && return COUNTER_SETS[vendor][set].metrics
+    out = String[]
+    for s in presets
+        append!(out, COUNTER_SETS[vendor][s].metrics)
+    end
+    return unique!(out)
+end
+# The preset names of `set` (a Symbol, or a tuple or vector of them), each a preset of the vendor, each once.
+function _preset_names(vendor, set)
     presets = set isa Symbol ? (set,) : Tuple(set)
     isempty(presets) && throw(ArgumentError("set must name at least one preset"))
     out = String[]
     for s in presets
         s isa Symbol || throw(ArgumentError("set is a preset name or a tuple or vector of them, got $(repr(s))"))
         haskey(COUNTER_SETS[vendor], s) || throw(ArgumentError("unknown $vendor counter set :$s (available: $(join(sort!(collect(keys(COUNTER_SETS[vendor]))), ", ")))"))
-        append!(out, COUNTER_SETS[vendor][s].metrics)
     end
-    return unique!(out)
+    return unique!(collect(Symbol, presets))
 end
 
 # The marker lets the workload (and `peak_flops_probe`) know it runs under a counter collector. Set through
@@ -379,7 +391,10 @@ and three of them are labels without a value (`memory_type`, `memory_access_type
 `memory_access_size_type`).
 `provenance` can record `tool_version`, `clock_control`, `cache_control`, `replay_mode`,
 and `counter_set`; only allowlisted measurement fields are retained, never commands or paths.
-A `counter_set` of several presets, `(:traffic, :caches)`, is kept as `"traffic+caches"`.
+A `counter_set` of several presets, `(:traffic, :caches)`, must name presets of the collection's
+vendor and is kept as `"traffic+caches"` (each preset once, in the order given, as the command
+collects them). Provenance is the caller's statement of how the collection was made; the reader
+does not check it against the collection.
 """
 function hw_counters(path::AbstractString; vendor = nothing, name = nothing, kernel = nothing, slots = nothing,
         device_overrides = Dict(), provenance = Dict(), required_metrics = nothing)
@@ -467,14 +482,18 @@ function _counter_csv_vendor(file)
 end
 
 const _COUNTER_PROVENANCE = ("tool_version", "clock_control", "cache_control", "replay_mode", "counter_set", "passes")
-function _counter_provenance(input)
+# The provenance is the caller's statement of how a collection was made, not something read from it. A
+# `counter_set` of several presets is checked against the vendor's presets and named the way the command collects
+# them (each once, in the order given), so one collection gets one string.
+function _counter_provenance(input; vendor::Union{Nothing, Symbol} = nothing)
     out = Dict{String, Any}()
     for (k, v) in pairs(input)
         String(k) in _COUNTER_PROVENANCE || continue
         ismissing(v) && continue
-        # several presets collected in one run, as `hw_counter_command(...; set = (:traffic, :caches))` takes them
-        String(k) == "counter_set" && v isa Union{Tuple, AbstractVector} && !isempty(v) && all(x -> x isa Union{Symbol, AbstractString}, v) &&
-            (v = join(String.(v), "+"))
+        if String(k) == "counter_set" && v isa Union{Tuple, AbstractVector}
+            all(x -> x isa Symbol, v) || throw(ArgumentError("provenance counter_set: several presets are given as Symbols, got $(repr(v))"))
+            v = join(String.(vendor === nothing ? unique(v) : _preset_names(vendor, v)), "+")
+        end
         v isa Union{AbstractString, Symbol, Real} || throw(ArgumentError("provenance values must be scalars"))
         out[String(k)] = v isa Symbol ? String(v) : v
     end
@@ -516,7 +535,7 @@ function _build_counters(collector::HWCounterCollector, file, dispatches, rows, 
                 throw(ArgumentError("required counter $c is unavailable on one or more selected dispatches"))
         end
     end
-    prov = _counter_provenance(provenance)
+    prov = _counter_provenance(provenance; vendor)
     # The tool's own replay pass count is provenance of THIS selection: every selected dispatch must
     # agree, and a caller-supplied value wins. (ncu writes it per launch as profiler__replayer_passes.)
     if !haskey(prov, "passes")
