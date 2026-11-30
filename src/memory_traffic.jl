@@ -180,9 +180,15 @@ function memory_traffic(mix, ics::AbstractVector{InstructionCounters})
         join(("$(first(split(ic.kernel, '('))): $w" for (ic, w) in zip(ics, why)), "; ")))
 end
 
-# The weight the rows of `memory_sites(::MemoryTraffic)` are ranked by, largest first. A metric
-# that was not collected weighs nothing, so its rows fall back to the executed count, which
-# also breaks ties.
+"""
+    TRAFFIC_ORDERS
+
+The named orders of the measured site table, the `by` keyword of
+[`memory_sites`](@ref)`(::MemoryTraffic)`: `:sectors` (sectors requested, global and local),
+`:excess` (sectors beyond the ideal number), `:executed`, `:bytes` and `:samples`. Rows are
+ranked largest first; a metric that was not collected weighs nothing, so its rows fall back
+to the executed count, which also breaks ties.
+"""
 const TRAFFIC_ORDERS = (:sectors, :excess, :executed, :bytes, :samples)
 function _traffic_weight(by::Symbol)
     by === :sectors && return r -> coalesce(r.sectors, 0) + coalesce(r.local_sectors, 0)

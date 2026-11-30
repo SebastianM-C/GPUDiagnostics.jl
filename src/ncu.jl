@@ -197,8 +197,10 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
 
 Intent-based presets: `COUNTER_SETS[:amd][:issue]` / `COUNTER_SETS[:nvidia][:issue]`,
 plus `:occupancy`, `:memory`, `:fp64`, and `:l2` for both vendors, and on NVIDIA `:stalls`
-(warp stall reasons, see [`NVIDIA_STALL_REASONS`](@ref)) and `:limiter` (speed of light,
-occupancy and stalls: the inputs of [`hw_counter_limiter`](@ref)). AMD has no per-reason stall
+(warp stall reasons, see [`NVIDIA_STALL_REASONS`](@ref)), `:limiter` (speed of light,
+occupancy and stalls: the inputs of [`hw_counter_limiter`](@ref)) and `:traffic` (memory
+traffic per instruction, read with [`hw_counter_instructions`](@ref) and joined onto a listing
+by [`memory_traffic`](@ref)). AMD has no per-reason stall
 counters; its `:occupancy` preset splits wave time into issuing, waiting on the arbiter and
 waiting on data. Each value is a [`CounterSet`](@ref) whose
 `notes` say what the preset answers, how its raw values must be read (which counters are

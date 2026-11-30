@@ -19,7 +19,7 @@ functions that were not inlined (`callee_spill_*_bytes`) and of the exception pa
 (`exception_helper_spill_*_bytes`). The static views on this page say which instructions, which
 source lines and which arrays, in every function of the kernel's code, without a profiler and
 for any target the kernel can be cross-compiled to. How often each instruction runs is not in
-them.
+them: that is [measured](@ref "Measured: counters per instruction") on NVIDIA and joined on.
 
 ```julia
 cks = compiled_kernels(backend; pattern = r"my_kernel") do
@@ -31,6 +31,7 @@ m.hot_loop.memory                                  # one pass through the hot lo
 memory_sites(m; hot_loop = true)                   # local accesses per source line (a Tables.jl table)
 memory_sites(m; functions = !is_exception_helper)  # the same without the exception path's code
 m.ir.allocas                                       # the private arrays the optimizer left in memory, and why
+t = memory_traffic(m, hw_counter_instructions("prof/step_source.csv"))   # measured weights (NVIDIA), below
 ```
 
 ## The memory instructions of the machine code
@@ -104,8 +105,8 @@ by hand that no fixture covers; an LDS promotion shows up as `shared_mem_bytes` 
   cold paths. A share of static
   instructions is not the share of executed ones: cold exception code dilutes it and loops
   concentrate it (`functions = !is_exception_helper` removes the exception functions, not the
-  cold branches inside the kernel). Use the static view to classify and locate, and hardware
-  counters for how much.
+  cold branches inside the kernel). Use the static view to classify and locate, and the
+  measured one (below) for how much.
 - **No tag is not the same as no spill.** `spill_*` is zero for a listing without tags, whether the
   kernel has no spills or the disassembler printed no annotations. On NVIDIA, a non-zero
   `spill_store_bytes` from `kernel_resources` next to a zero here suggests the tags are missing
@@ -148,13 +149,97 @@ by hand that no fixture covers; an LDS promotion shows up as `shared_mem_bytes` 
   private and a shared path next to the global one. The breakdown assumes the pointer is device
   memory, as a kernel's arrays are, and does not list those paths.
 
-## Measured counterpart
+## Measured: counters per instruction
 
-The static breakdown says what each access is and where it comes from, not how often it runs.
-That is a counter question: Nsight Compute counts executed local loads and stores
-(`smsp__sass_inst_executed_op_local_ld` / `_st`) and executed spill instructions
-(`sass__inst_executed_register_spilling`: local and shared spills together, where `spill_*`
-here are the local ones), collected with `hw_counter_command(...; metrics = [...])`
-(see [Hardware counters](hw_counters.md)). The counter definitions of rocprofv3
-(`counter_defs.yaml` of rocprofiler-sdk in ROCm 7.0 and 7.2) list no scratch or spill counter
-for gfx942, gfx950 or gfx1100; that was read from the definitions, not checked on hardware.
+The static views say what each access is and where it comes from, not how often it runs. On
+NVIDIA that is measurable per instruction, and the measurement joins onto the listing:
+
+```julia
+# the workload (run.jl) marks a steady-state window
+hw_counter_window(backend) do
+    step!(state)
+end
+
+# the driver: collect the :traffic preset over the window, export the per-instruction page
+cmd = hw_counter_command(NsightCompute(), `julia --project run.jl`; set = :traffic,
+    dir = "prof", name = "step", profile_from_start = false)
+run(cmd)
+run(hw_counter_source_command("prof/step.ncu-rep"; output = "prof/step_source.csv"))
+
+# join the profile with the listing of the same kernel, recorded in this process
+ics = hw_counter_instructions("prof/step_source.csv")
+m = kernel_instruction_mix(backend, ck)
+t = memory_traffic(m, ics)
+t.memory.local_load / t.executed                 # a share of executed instructions
+memory_sites(t; spaces = (:local, :global))      # per source line, largest sector volume first
+```
+
+Nsight Compute collects a set of metrics per instruction address (`ncu --query-metrics-collection
+source` lists them); the `:traffic` preset of [`COUNTER_SETS`](@ref) asks for those and for the
+kernel-level counters their sums must reproduce. [`hw_counter_instructions`](@ref) reads them
+from the report's source page, and [`memory_traffic`](@ref) joins them onto the listing by the
+instruction offset. The listing comes from a compilation in this process and the profile from
+the process that ran under the profiler, so the join first checks that both describe the same
+code (the same number of instructions, the same memory opcode at the same offsets) and throws
+otherwise. Given the whole collection it picks the kernel whose code matches, which avoids
+matching names: the profiler prints a demangled signature, a recorded kernel has a Julia name.
+
+Every memory instruction becomes a [`MeasuredAccess`](@ref):
+
+| field | from | meaning |
+|---|---|---|
+| `executed` | `inst_executed` | executions per warp |
+| `thread_executed` | `thread_inst_executed_true` | executions by threads whose predicate was true |
+| `space` | `memory_type` | the address space the access had when it ran: a generic access is in the space it went to |
+| `sectors`, `sectors_ideal` | `memory_l2_theoretical_sectors_global` and `_ideal` | 32-byte sectors a global access requested, and the number with a warp's threads in consecutive memory: 4 per warp for 32-bit data |
+| `local_sectors` | `memory_l2_theoretical_sectors_local` | sectors a local access requested |
+| `samples` | `smsp__pcsamp_sample_count` | warp samples taken at the instruction |
+
+`t.memory` holds the executed counts over [`TRAFFIC_CLASSES`](@ref): `local_*` with its
+`spill_*` subset (the tagged instructions) and its `local_generic_*` subset (generic
+instructions that went to local memory), `global_*` and `shared_*`. `t.executed` is the
+executed count of all instructions of the kernel, the denominator of a share.
+
+[`memory_sites`](@ref) of a `MemoryTraffic` is the site table with measured columns
+(`executed`, `share`, `bytes`, `sectors`, `sectors_ideal`, `local_sectors`, `samples`). `by`
+orders it: `:sectors` (the default) by the sectors requested, global and local together, which
+is the volume a memory-bound kernel is limited by; `:excess` by what a coalesced layout would
+save; `:executed`, `:bytes`, `:samples`, or a function of a row.
+
+### What the calibration kernels show
+
+`test/gpu/traffic_probe.jl` has seven kernels whose answers are known before the run. The
+hardware suite runs them under Nsight Compute and asserts the answers; `test/fixtures/traffic/`
+keeps the capture of three of them (H100 NVL, sm_90, Nsight Compute 2026.1.0), which the unit
+suite joins with the package's listings of the same kernels:
+
+| kernel | measured |
+|---|---|
+| a load through a random permutation | the gathered load requested 1,048,477 sectors where 131,072 would do (32 per warp against 4); the index load and the store requested 131,072 each |
+| an aggregate passed to a device function that was not inlined | 32,768 local stores in the kernel; the callee's 2,048 reads are generic instructions that went to local memory; no spill |
+| 24 `Float64` values live across a loop under a 32-register cap | every local access is a tagged spill: 1,531,904 executions, the value of `sass__inst_executed_register_spilling` |
+
+In all three the per-instruction sums reproduce the kernel-level counters of the same collection
+exactly: executed instructions, local and global loads and stores, sectors. The second row is
+the case the static view cannot settle: by count the callee's read ties with the kernel's own
+store (one per warp each), by sectors it is six times larger, because each thread reads a
+different element of its private copy.
+
+### Limits of the measured view
+
+- **NVIDIA only.** The counter definitions of rocprofv3 (`counter_defs.yaml` of rocprofiler-sdk
+  in ROCm 7.0 and 7.2) list no scratch or spill counter for gfx942, gfx950 or gfx1100; that was
+  read from the definitions, not checked on hardware.
+- **Not a timing.** The per-instruction metrics are collected by patching the kernel's code, in
+  five replay passes per launch on sm_90: profile a window, and read counts, not durations.
+- **A sample lands on the instruction that waits.** That is the consumer of a load, not the
+  load: read `samples` per function or loop, and `sectors` per line.
+- **The line table of a device function that was not inlined can be wrong.** In the fixture, the
+  callee's read is filed under a line of another file. The function name is right:
+  `MemoryAccess.function_name`, and the `functions` filter.
+- **The same-code check compares opcodes, not operands.** Two builds that differ only in
+  operands pass it.
+- **`sass__inst_executed_local_loads` and its siblings need the hardware counters.** Nsight
+  Compute derives them from `smsp__sass_inst_executed_op_local_ld` etc. and leaves them out of
+  the report, without a message, when those are not collected. The preset asks for the hardware
+  counters.

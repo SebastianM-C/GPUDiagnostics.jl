@@ -27,8 +27,10 @@ same kernels, written by a second run of the probe with `GPUDIAGNOSTICS_TRAFFIC_
 process of its own. Paths are rewritten as in `../memory/` (the probe's directory is `/example`,
 the depot's `packages/` is `/depot/packages`) and runs of spaces shrink to one.
 
-The kernel-level counters of the same collection, from its raw page, which the tests hold the
-per-instruction sums against:
+`probe_raw_sm90.csv` is the raw page of the same collection (the CSV `hw_counter_command` writes),
+cut to those three kernels and to the identity columns, the duration, the replay pass count and the
+`:traffic` preset's metrics; process, context, stream and device identifiers were replaced by
+fixed values. The tests hold the per-instruction sums against its kernel-level counters:
 
 | kernel | `smsp__inst_executed.sum` | local loads / stores | global loads / stores | `sass__inst_executed_register_spilling` |
 |---|---|---|---|---|

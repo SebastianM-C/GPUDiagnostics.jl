@@ -569,7 +569,19 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test_throws KeyError g["no_such_metric"]
 
         # the kernel-level counters of the same collection, from its raw page: the per-instruction sums reproduce them
+        raw = Dict(kernel_name_stem(h.kernel) => h for h in hw_counter_kernels(fx("probe_raw_sm90.csv")))
+        total(k, n) = Int(only(raw[k][n]))
         executed(ic) = Int(sum(skipmissing(ic["inst_executed"])))
+        for (ic, k) in zip(ics, ("traffic_gather", "traffic_call", "traffic_spill"))
+            by_(space, dir) = Int(sum((ic["inst_executed"][i] for i in 1:length(ic) if ic["memory_type"][i] == space && ic["memory_access_type"][i] == dir); init = 0.0))
+            @test executed(ic) == total(k, "smsp__inst_executed.sum") == total(k, "inst_executed")
+            @test by_("Local", "Load") == total(k, "smsp__sass_inst_executed_op_local_ld.sum") == total(k, "sass__inst_executed_local_loads")
+            @test by_("Local", "Store") == total(k, "smsp__sass_inst_executed_op_local_st.sum")
+            @test by_("Global", "Load") == total(k, "smsp__sass_inst_executed_op_global_ld.sum")
+            @test by_("Global", "Store") == total(k, "smsp__sass_inst_executed_op_global_st.sum")
+            @test Int(sum(skipmissing(ic["memory_l2_theoretical_sectors_global"]))) == total(k, "memory_l2_theoretical_sectors_global")
+            @test raw[k].provenance["passes"] == 5
+        end
         by(ic, space, dir) = Int(sum((ic["inst_executed"][i] for i in 1:length(ic) if ic["memory_type"][i] == space && ic["memory_access_type"][i] == dir); init = 0.0))
         @test (executed(g), executed(c), executed(sp)) == (819_200, 161_792, 2_646_016)                     # smsp__inst_executed.sum
         @test (by(g, "Global", "Load"), by(g, "Global", "Store"), by(g, "Local", "Load")) == (65_536, 32_768, 0)
@@ -615,7 +627,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         end
         # tagged spills: the executed count on the listing's tagged instructions is the collection's spill counter
         at = index(sp)
-        @test Int(sum(sp["inst_executed"][at[a.offset]] for a in mixes[3].accesses if a.spill)) == 1_531_904   # sass__inst_executed_register_spilling
+        @test Int(sum(sp["inst_executed"][at[a.offset]] for a in mixes[3].accesses if a.spill)) == 1_531_904 == total("traffic_spill", "sass__inst_executed_register_spilling")
         @test all(a -> a.spill, filter(a -> a.space === :local, mixes[3].accesses))
         # a generic load in the device function that was not inlined: local when it ran, one per warp
         at = index(c)
@@ -642,6 +654,18 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test_throws "no kernel of the collection has this code" memory_traffic(mg, ics[2:3])
         @test_throws "2 kernels of the collection have this code" memory_traffic(mg, [ics[1], ics[1]])
         @test occursin("differ", something(GPUDiagnostics._traffic_mismatch(merge_accesses(mg), ics[1]), ""))
+
+        # the join against the kernel-level counters of the same collection (raw page): every class closes
+        raw = Dict(kernel_name_stem(h.kernel) => h for h in hw_counter_kernels(fx("probe_raw_sm90.csv")))
+        for t in (tg, tc, ts)
+            h = raw[kernel_name_stem(t.kernel)]
+            total(n) = Int(only(h[n]))
+            @test t.executed == total("smsp__inst_executed.sum")
+            @test t.memory.spill_load + t.memory.spill_store == total("sass__inst_executed_register_spilling")
+            @test (t.memory.local_load, t.memory.local_store) == (total("smsp__sass_inst_executed_op_local_ld.sum"), total("smsp__sass_inst_executed_op_local_st.sum"))
+            @test (t.memory.global_load, t.memory.global_store) == (total("smsp__sass_inst_executed_op_global_ld.sum"), total("smsp__sass_inst_executed_op_global_st.sum"))
+            @test t.samples == total("smsp__pcsamp_sample_count")
+        end
 
         # gather: global only; the x load asks for 8 times the sectors of a coalesced one
         @test (tg.memory.global_load, tg.memory.global_store, tg.memory.local_load) == (65_536, 32_768, 0)

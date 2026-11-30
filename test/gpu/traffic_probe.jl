@@ -1,12 +1,12 @@
 # Calibration kernels for memory traffic per instruction: each has an answer known before the run
-# (the table at the end). Warm-up launches stay outside the window; one launch of each kernel is
-# inside `hw_counter_window`. Run it under Nsight Compute with the `:traffic` preset and
-# `profile_from_start = false`, then export the source page (`hw_counter_source_command`).
-# With GPUDIAGNOSTICS_TRAFFIC_DUMP=<dir> it profiles nothing: it records the kernels and writes
-# the package's own listing of each to <dir>/<kernel>.sass, in a process of its own. NVIDIA only.
+# (the table at the end). Run as a script under Nsight Compute with the `:traffic` preset and
+# `profile_from_start = false`: warm-up launches stay outside the window, one launch of each kernel
+# is inside `hw_counter_window`. With GPUDIAGNOSTICS_TRAFFIC_DUMP=<dir> it profiles nothing and writes
+# the package's own listing of each kernel to <dir>/<kernel>.sass. Included from another file it only
+# defines the kernels and `traffic_launches`. NVIDIA only (`@cuda` and `maxregs`).
 using KernelAbstractions, Adapt, CUDA, GPUDiagnostics, Random
 using Base.Cartesian: @nexprs
-backend = CUDABackend()
+# (the backend and the data are made below: the file can be included for its kernels alone)
 
 # unit stride: a warp reads 32 consecutive Float32 = 128 B = 4 sectors per request
 @kernel function traffic_unit!(out, @Const(x), @Const(y))
@@ -78,45 +78,54 @@ function traffic_spill(out, x, n)
     return
 end
 
-N = 2^20                # 32768 warps
-M = 2^16                # 2048 warps
-niter = Int32(16)
-Random.seed!(1)
-x = Adapt.adapt(backend, rand(Float32, N)); y = Adapt.adapt(backend, rand(Float32, N)); out = similar(x)
-xs = Adapt.adapt(backend, rand(Float32, 8N))
-perm = Adapt.adapt(backend, Int32.(randperm(N)))
-xp = Adapt.adapt(backend, rand(Float32, M)); outp = similar(xp); idxp = Adapt.adapt(backend, rand(Int32(0):Int32(63), M))
-xd = Adapt.adapt(backend, rand(Float64, M)); outd = similar(xd)
+"""
+    traffic_launches(backend; N = 2^20, M = 2^16, niter = Int32(16)) -> Vector{Pair{String, Function}}
 
-launches = [
-    () -> traffic_unit!(backend, 256)(out, x, y; ndrange = N),
-    () -> traffic_stride!(backend, 256)(out, xs; ndrange = N),
-    () -> traffic_gather!(backend, 256)(out, x, perm; ndrange = N),
-    () -> traffic_private!(backend, 256)(outp, xp, idxp, niter; ndrange = M),
-    () -> traffic_call!(backend, 256)(outd, xd, idxp; ndrange = M),
-    () -> traffic_wide!(backend, 256)(outd, xd, niter; ndrange = M),
-    () -> (@cuda threads = 256 blocks = cld(M, 256) maxregs = 32 traffic_spill(outd, xd, niter)),
-]
-launch_all() = foreach(f -> (f(); KernelAbstractions.synchronize(backend)), launches)
+The probe's launches, `name => closure`, one per kernel, on data made here. `N` threads (N ÷ 32
+warps) for the three global-memory kernels, `M` for the others.
+"""
+function traffic_launches(backend; N = 2^20, M = 2^16, niter = Int32(16))
+    Random.seed!(1)
+    x = Adapt.adapt(backend, rand(Float32, N)); y = Adapt.adapt(backend, rand(Float32, N)); out = similar(x)
+    xs = Adapt.adapt(backend, rand(Float32, 8N))
+    perm = Adapt.adapt(backend, Int32.(randperm(N)))
+    xp = Adapt.adapt(backend, rand(Float32, M)); outp = similar(xp); idxp = Adapt.adapt(backend, rand(Int32(0):Int32(63), M))
+    xd = Adapt.adapt(backend, rand(Float64, M)); outd = similar(xd)
+    return [
+        "traffic_unit" => () -> traffic_unit!(backend, 256)(out, x, y; ndrange = N),
+        "traffic_stride" => () -> traffic_stride!(backend, 256)(out, xs; ndrange = N),
+        "traffic_gather" => () -> traffic_gather!(backend, 256)(out, x, perm; ndrange = N),
+        "traffic_private" => () -> traffic_private!(backend, 256)(outp, xp, idxp, niter; ndrange = M),
+        "traffic_call" => () -> traffic_call!(backend, 256)(outd, xd, idxp; ndrange = M),
+        "traffic_wide" => () -> traffic_wide!(backend, 256)(outd, xd, niter; ndrange = M),
+        "traffic_spill" => () -> (@cuda threads = 256 blocks = cld(M, 256) maxregs = 32 traffic_spill(outd, xd, niter)),
+    ]
+end
 
-launch_all(); launch_all()      # compile and warm up: never profiled under profile_from_start = false
-dump = get(ENV, "GPUDIAGNOSTICS_TRAFFIC_DUMP", "")
-if isempty(dump)
-    hw_counter_window(launch_all, backend)
-    println("traffic_probe: ", length(launches), " launches in the window; profiler_attached=", something(profiler_attached(), "nothing"))
-else
-    mkpath(dump)
-    seen = Set{String}()
-    for ck in compiled_kernels(launch_all, backend; pattern = r"traffic_")
-        ck.name in seen && continue
-        push!(seen, ck.name)
-        stem = replace(ck.name, r"^#?(gpu_)?" => "", r"[^A-Za-z0-9_]" => "")
-        r = kernel_resources(backend, ck)
-        m = kernel_instruction_mix(backend, ck; dump = joinpath(dump, stem * ".sass"), ir = false)
-        println("traffic_probe: ", stem, " ", m.target, " ", r.registers, " registers, ", m.total, " instructions, tagged spill bytes ",
-            m.memory.spill_store_bytes, "/", m.memory.spill_load_bytes)
+function traffic_probe_main()
+    backend = CUDABackend()
+    launches = traffic_launches(backend)
+    launch_all() = foreach(l -> (last(l)(); KernelAbstractions.synchronize(backend)), launches)
+    launch_all(); launch_all()      # compile and warm up: never profiled under profile_from_start = false
+    dump = get(ENV, "GPUDIAGNOSTICS_TRAFFIC_DUMP", "")
+    if isempty(dump)
+        hw_counter_window(launch_all, backend)
+        println("traffic_probe: ", length(launches), " launches in the window; profiler_attached=", something(profiler_attached(), "nothing"))
+    else
+        mkpath(dump)
+        seen = Set{String}()
+        for ck in compiled_kernels(launch_all, backend; pattern = r"traffic_")
+            ck.name in seen && continue
+            push!(seen, ck.name)
+            stem = replace(ck.name, r"^#?(gpu_)?" => "", r"[^A-Za-z0-9_]" => "")
+            r = kernel_resources(backend, ck)
+            m = kernel_instruction_mix(backend, ck; dump = joinpath(dump, stem * ".sass"), ir = false)
+            println("traffic_probe: ", stem, " ", m.target, " ", r.registers, " registers, ", m.total, " instructions, tagged spill bytes ",
+                m.memory.spill_store_bytes, "/", m.memory.spill_load_bytes)
+        end
     end
 end
+abspath(PROGRAM_FILE) == (@__FILE__) && traffic_probe_main()
 
 # Expected, as executed warp-level totals (written before the first run; N/32 = 32768 warps for the
 # first three kernels, M/32 = 2048 for the others):

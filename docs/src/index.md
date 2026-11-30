@@ -28,7 +28,7 @@ gpu_memory_info(backend), gpu_power(backend), gpu_utilization(backend)
 - [Telemetry](telemetry.md) — the out-of-process sampler, its columns, GPM counters, stats.
 - [Measured peak and cheap probes](peaks_probes.md) — FMA-chain peak FLOP/s, launch overhead, host snapshot, warm-up accounting.
 - [Resource report and instruction mix](resources_mix.md) — registers / spills / occupancy, the static ISA and IR mix, cross-compilation, the FP64 issue floor.
-- [Memory traffic by cause](memory_traffic.md) — local memory / scratch split into spills and private arrays, per source line, and the IR's surviving allocas.
+- [Memory traffic by cause](memory_traffic.md) — local memory / scratch split into spills and private arrays, per source line, and the IR's surviving allocas; on NVIDIA, the measured weight of every memory instruction (executed count, sectors) joined onto the listing.
 - [Hardware counters](hw_counters.md) — rocprofv3 / Nsight Compute collectors and a shared per-dispatch result.
 - [Report layer](report.md) — `diagnostics_dict`, `show`, Tables.jl.
 - [Porting a backend](porting.md) — the `backend_*` contract.

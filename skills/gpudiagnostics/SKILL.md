@@ -31,6 +31,7 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
 | Need per-dispatch hardware counters on AMD or NVIDIA | `hw_counter_command` wraps the process, `hw_counters` parses, `hw_counter_derived` returns per-dispatch columns; `hw_counter_summary` reduces them. Check architecture and measurement denominators. | `hw_counters.md` |
 | "Which kernels of the step hold the time and what limits each" (NVIDIA) | `hw_counter_command(...; section_set = :detailed, profile_from_start = false)` (or `set = :limiter`) with `hw_counter_window(backend) do … end` around steady-state steps; `hw_counter_by_kernel(csv)` → share, throughputs, top stalls, `limiter` per kernel | `hw_counters.md` |
 | A kernel touches local memory / scratch: spills or private arrays, and which lines | `kernel_instruction_mix(backend, ck)`: `.memory` / `.hot_loop.memory` (`local_*` with its tagged `spill_*` subset), `memory_sites(m; hot_loop = true)` per Julia line; `m.ir.allocas` says which array is in memory and why (`:dynamic_index`, `:escapes`). Static: code, not execution; cross-compiles too | `memory_traffic.md` |
+| Which lines generate the memory traffic of a memory-bound kernel, measured (NVIDIA) | `hw_counter_command(...; set = :traffic, profile_from_start = false)` around a window, `hw_counter_source_command` to export, `hw_counter_instructions` to read, `memory_traffic(mix, ics)` to join with the listing; `memory_sites(t; spaces = (:local, :global))` ranks lines by sectors requested (`by`). Executed shares, generic accesses resolved to where they went | `memory_traffic.md` |
 | Need the results in a manifest / table | `diagnostics_dict(x; prefix)` per result; `GPUTelemetry` is a Tables.jl table | `report.md` |
 
 ## Rules an agent gets wrong without being told
@@ -57,6 +58,12 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
   function, that function reads it through `generic_*` accesses, which the `local_*` counts leave
   out (`spaces = (:local, :generic)` lists them, without saying which go to that array);
   `functions = !is_exception_helper` drops the exception path's code. A static share is not an executed share.
+- **The measured join checks the code, not the name.** `memory_traffic(mix, ics)` refuses a profile whose
+  instruction count or memory opcodes differ from the listing (another specialization, target or package
+  version) and says why; pass the whole collection and it picks the matching kernel. Its counts are per
+  warp (`executed`) or per predicated-on thread (`thread_executed`, `bytes`). A sample lands on the
+  instruction that waits, not on the load, and the line table of a function that was not inlined can be
+  wrong: trust `function_name` there. The collection patches the code, so its durations are not timings.
 - **`compute_util` is per-vendor.** NVML = fraction of time any kernel was resident; amdgpu = closer to
   SM busy. Compare within a vendor only. `thread_fill_occupancy` is a static upper bound.
 - **Read busy medians.** `<col>_busy_mean` / `_busy_median` (rows with `compute_util ≥ 0.5`), not window
