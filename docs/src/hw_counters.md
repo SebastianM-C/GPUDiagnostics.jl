@@ -239,7 +239,7 @@ tool is not found; `GPUDIAGNOSTICS_COUNTER_TOOL` points at one outside `PATH` an
 | `:occupancy` | resident waves and wait fractions (quad-cycle SQ counters) → latency-bound vs issue-bound | achieved warps per SM over active cycles → `nvidia_active_occupancy` |
 | `:memory` | TA / TD busy, TCP stalls, L1 miss → is the in-order vector-memory pipe the wall | DRAM bytes → achieved bandwidth |
 | `:fp64` | FMA / ADD / MUL / TRANS F64 per wave → `fp64_flop_per_slot` against the algorithmic count | DFMA / DADD / DMUL per thread → `fp64_flop_per_slot` |
-| `:l2` | TCC hits / misses, fabric and HBM reads → does the working set live in L2 or HBM | L2 sector hit rate → `nvidia_l2_sector_hit_rate` |
+| `:l2` | TCC hits / misses, fabric and HBM reads → does the working set live in L2 or HBM | hits over all L2 sector lookups, write lookups counted as hits → `nvidia_l2_sector_hit_rate`; not a read hit rate (item 9 of [Reading the counters](@ref)) |
 | `:stalls` | — (no per-reason counters; `:occupancy` splits waiting on data from waiting on the arbiter) | cycles per issued instruction spent in each warp stall reason → `nvidia_stall_<reason>` |
 | `:limiter` | — | speed of light (SM, memory, DRAM throughput as fractions of peak), achieved and theoretical occupancy, and the stalls → `hw_counter_limiter` |
 | `:traffic` | — | per instruction: executed count, run-time address space, sectors addressed against ideal, local sectors, samples; and the kernel-level spill, local and global counters their sums are held against → `hw_counter_instructions`, [`memory_traffic`](@ref) |
@@ -415,6 +415,18 @@ already cost time (rocprofv3 1.1.0 on gfx942 unless stated):
    `rocm/dev-ubuntu-24.04` plus `libdw1`, `--device=/dev/kfd --device=/dev/dri
    --security-opt seccomp=unconfined --ipc=host`, the host's juliaup and depot bind-mounted with
    `HOME` and `JULIA_DEPOT_PATH` set, and `ROCM_PATH=/opt/rocm`.
+9. **NVIDIA's L2 hit rate is not a read hit rate.** The `:l2` preset's `lts__t_sector_hit_rate.pct`
+   (`nvidia_l2_sector_hit_rate`) is, in Nsight Compute's words, the "proportion of L2 sector
+   lookups that hit": hits over every L2 sector lookup, of every source and operation. Write
+   lookups count as hits (a full-sector write needs no data), and on parts with two L2 partitions
+   (A100, H100) a sector that crosses the fabric between them is looked up in both. A kernel that
+   streams 128 MiB of `Float64` through, every one of its reads a miss, gave 50.67 % on an H100 NVL
+   (Nsight Compute 2026.1.0) and 62.06 % on an A100 PCIe (2026.3.1), where over a third of the
+   hits came from lookups that were neither reads nor writes, which were not identified. The value has also exceeded
+   100 % (100.5 % for a 4 MiB fill on the A100, 121.3 % for an 8 MiB fill collected without cache
+   control), because hits and lookups can come from different replay passes. Compare it between
+   launches of one kernel; do not read it as the share of reads L2 served. Those runs are
+   validation runs of the probes behind this page; their output is not in the repository.
 
 Kernel names as the tools report them: KernelAbstractions kernels are `gpu_<kernel name>(…)`,
 AcceleratedKernels' `foreachindex` is `gpu__forindices_global_(…)`, and runtime-internal
@@ -486,7 +498,7 @@ report the number of contributing observations.
 | `amd_elapsed_occupancy` | `sq_cycle_unit × SQ_WAVE_CYCLES / (GRBM_GUI_ACTIVE / n_xcd) / n_cu / max_waves_per_cu`; the unit is 4 on CDNA, 1 on RDNA. |
 | `nvidia_active_occupancy` | SM active-warp percentage of sustained peak over active cycles / 100. Its averaging window differs from AMD's estimate. |
 | `amd_l2_request_hit_rate` | TCC hits / (hits + misses). |
-| `nvidia_l2_sector_hit_rate` | L2 sector lookup hit percentage / 100; sectors and requests are distinct denominators. |
+| `nvidia_l2_sector_hit_rate` | L2 sector lookup hits over all L2 sector lookups (every source and operation, write lookups counted as hits) / 100; not the share of reads L2 served, and seen above 1; sectors and requests are distinct denominators. |
 | `nvidia_fp64_pipe_peak_fraction` | FP64 pipe percentage of sustained peak over active cycles / 100; not a portable fraction of wall time issuing FP64. |
 
 AMD issue, wait, residency and unit-busy estimates keep `amd_` names. The formulas retain

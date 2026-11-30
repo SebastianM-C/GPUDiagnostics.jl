@@ -388,8 +388,9 @@ of the static method. One row per site, a Tables.jl table whose columns do not d
   site's accesses address, the tool's theoretical count. A gather and a private-array read at a
   per-thread index rank above a coalesced access that runs as often. It is a ranking of
   demand, not a measurement of what limits the kernel: an access served from cache weighs the
-  same as one that goes to DRAM. The kernel's cache hit rate (`:l2`) and throughputs
-  (`:limiter`) say whether memory limits the kernel, not which line does;
+  same as one that goes to DRAM. The kernel's throughputs (`:limiter`) say whether memory
+  limits the kernel, not which line does; the `:l2` preset's hit rate counts write lookups as
+  hits and is not the share of reads L2 served;
 - `:excess` — sectors beyond the tool's ideal number on the global accesses. The ideal is for
   the threads that took part, so the excess depends on how many did as well as on the layout;
 - `:executed` — executed memory instructions, the measured counterpart of the static table;

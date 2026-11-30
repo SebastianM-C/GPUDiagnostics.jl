@@ -239,7 +239,9 @@ unit suite has the case as a synthetic profile.)
 together; `:excess` by the sectors beyond the ideal number; `:executed`, `:bytes`, `:samples`,
 or a function of a row. The sector counts are the tool's theoretical ones, what the accesses
 address: they rank demand. Whether that demand is what limits the kernel is a question for the
-cache hit rate (the `:l2` preset) and the throughputs (`:limiter`) of the same kernel.
+throughputs (`:limiter`) of the same kernel. The `:l2` preset's hit rate does not answer it: it
+divides hits by every L2 sector lookup, writes included, and counts write lookups as hits, so a
+kernel whose every read misses can show 50 % or more (item 9 of [Reading the counters](@ref)).
 
 For a run manifest, `diagnostics_dict(t; prefix = "kernel_")` gives the totals of a
 `MemoryTraffic` as flat keys: `traffic_kernel` (the profiler's full name of the kernel, argument

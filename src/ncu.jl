@@ -155,7 +155,14 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "active-cycle fraction of its sustained peak (sm__pipe_fp64_cycles_active…pct_of_peak_sustained_active " *
         "→ nvidia_fp64_pipe_peak_fraction), the question 'is the FP64 pipe the wall': a kernel at 88 % " *
         "pipe fraction gained only 7–9 % from removing integer work. Three to four replay passes on sm_120.",
-    :l2 => "lts__t_sector_hit_rate.pct: L2 hit rate over 32 B SECTOR lookups (nvidia_l2_sector_hit_rate). " *
+    :l2 => "lts__t_sector_hit_rate.pct (nvidia_l2_sector_hit_rate), Nsight Compute's \"proportion of L2 sector " *
+        "lookups that hit\": hits over ALL L2 sector lookups, of every source (L1, and on parts with two L2 " *
+        "partitions the fabric between them, which looks a crossing sector up a second time) and every operation. " *
+        "Write lookups count as hits, so this is not a read hit rate: a kernel that streams 128 MiB of Float64 " *
+        "through, every read a miss, gave 50.67 % on an H100 NVL (Nsight Compute 2026.1.0) and 62.06 % on an A100 " *
+        "PCIe (2026.3.1; there over a third of the hits came from lookups that were neither reads nor writes, which were " *
+        "not identified), and values above 100 % were seen (up to 121.3 %: hits and lookups counted in different " *
+        "replay passes). Use it to compare launches of one kernel, not as the share of reads served by L2. " *
         "Sectors are not AMD's TCC requests, so the two hit rates have different denominators and are " *
         "not directly comparable. Three replay passes on sm_120.",
     :stalls => "Why warps do not issue: smsp__average_warps_issue_stalled_<reason>_per_issue_active.ratio for " *

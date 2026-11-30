@@ -335,6 +335,8 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         end
         @test occursin("FOUR counters", COUNTER_SETS[:amd][:l2].notes) && occursin("per-WAVE", COUNTER_SETS[:amd][:issue].notes)
         @test occursin("EVENT counts", COUNTER_SETS[:amd][:memory].notes) && occursin("per-THREAD", COUNTER_SETS[:nvidia][:fp64].notes)
+        # NVIDIA's L2 ratio is over every lookup, write lookups counted as hits: the note must not sell it as a read hit rate
+        @test occursin("Write lookups count as hits", COUNTER_SETS[:nvidia][:l2].notes) && occursin("not a read hit rate", COUNTER_SETS[:nvidia][:l2].notes)
     end
 
     @testset "ncu sections, window, stall and limiter presets" begin

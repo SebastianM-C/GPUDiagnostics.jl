@@ -66,7 +66,9 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
   kernel and sums them (an entry that already sums several launches, from `combine = true`, is refused). Counts are per warp (`executed`) or per
   predicated-on thread (`thread_executed`, `bytes`); an instruction whose predicate no thread took in a
   launch is in no class there (`accessed`). Sectors are what the accesses address, not what reached L2 or
-  DRAM: they rank demand, `:l2` (hit rate) and `:limiter` (throughputs) say whether it limits. A sample is
+  DRAM: they rank demand, and `:limiter` (throughputs) says whether it limits. `:l2` is not a read hit rate: it
+  divides hits by all L2 sector lookups, write lookups counted as hits (a stream whose every read missed: 50.67 %
+  on an H100 NVL, 62.06 % on an A100), and was seen above 100 %. A sample is
   where the program counter was, with no stall reason, and the line table of a function that was not
   inlined can be wrong: trust `function_name` there. Durations of this collection are the profiler's
   measurement under replay, not a benchmark.
