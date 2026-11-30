@@ -19,7 +19,8 @@ Not registered yet: `pkg> add https://github.com/SebastianM-C/GPUDiagnostics.jl`
 | What did the device do while the code ran — power, clocks, temperature, achieved occupancy? | `with_gpu_sampler` (an out-of-process child, one TSV row per device per tick), `gpu_telemetry_stats` | [telemetry](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/telemetry/) |
 | What FP64 / FP32 rate can scalar code reach on this device, at the clocks it holds? | `peak_flops_probe` / `measure_peak_flops` (FMA-chain probe swept over chains × launch size, never routed to matrix units; `measure_gemm_flops` is the matrix-unit reference) | [measured peak](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/peaks_probes/) |
 | What does a launch cost; what is this host, really? | `measure_launch_overhead`, `host_snapshot` (threads vs cgroup quota, driver / runtime versions) | [probes](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/peaks_probes/) |
-| Registers, spills, shared memory, theoretical occupancy of the kernels that actually ran? | `compiled_kernels`, `kernel_resources` → `KernelResources` | [resource report](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/resources_mix/) |
+| Registers, spills, shared memory, theoretical occupancy of the kernels that actually ran, at which block size? | `compiled_kernels`, `kernel_resources` → `KernelResources` (`block_size_source`: static, predicted for an `ndrange`, recorded launches, suggested, assumed) | [resource report](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/resources_mix/) |
+| Which kernels of code I do not instrument hold the device time, and with which block sizes were they launched (NVIDIA)? | `kernel_times(f, backend)` → `KernelTimes`; `compiled_kernels(f, backend; launches = true)` for the launches of each kernel (CUPTI, opt-in, process-wide) | [kernel timing](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/device_timing/) |
 | Is the kernel's local memory / scratch spills or private arrays, and from which source lines? | `kernel_instruction_mix(...).memory` (spill-tagged subset of the local accesses), `memory_sites`, `kernel_ir_mix(...).allocas` | [memory traffic](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/memory_traffic/) |
 | Which lines generate a kernel's memory traffic, measured (NVIDIA)? | `hw_counter_command(...; set = :traffic)`, `hw_counter_instructions`, `memory_traffic(mix, ics)`, `memory_sites(traffic)` | [memory traffic](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/memory_traffic/) |
 | What instructions is the kernel made of — here, or on a GPU I have not rented yet? | `kernel_instruction_mix` (AMD ISA / NVIDIA SASS by class, per loop; `target = "gfx942"` cross-compiles), `kernel_ir_mix`, `fp64_issue_floor` | [instruction mix](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/resources_mix/) |
@@ -77,20 +78,20 @@ GPUDIAGNOSTICS_GPU=rocm …
 ```
 
 Hardware the package has been exercised on (hand-run suite, or the probe / sampler / counter paths
-through a production campaign). The rows date from v0.4.2; what ran again while v0.8.0 was developed
-is marked as such:
+through a production campaign). The rows date from v0.4.2; what ran again while v0.8.0 or v0.9.0 was
+developed is marked as such:
 
 | card | architecture | what ran |
 |---|---|---|
-| NVIDIA A100 PCIe 40 GB | sm_80 | hardware suite; swept peak probe (99 % of spec); sampler without GPM (Ampere). v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.3.1) |
+| NVIDIA A100 PCIe 40 GB | sm_80 | hardware suite; swept peak probe (99 % of spec); sampler without GPM (Ampere). v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.3.1). v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes |
 | NVIDIA H100 PCIe | sm_90 | hardware suite (also with the A100 in one process); probe, sampler, GPM |
-| NVIDIA H100 NVL | sm_90 | v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.1.0); measured memory traffic of every kernel of a particle-in-cell step |
+| NVIDIA H100 NVL | sm_90 | v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.1.0); measured memory traffic of every kernel of a particle-in-cell step. v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes |
 | NVIDIA H100 SXM | sm_90 | probe, sampler, GPM; Nsight Compute counter presets (`fp64`, `issue`, `occupancy`, `memory`, `l2`) |
 | NVIDIA H200 SXM | sm_90 | probe, sampler, GPM |
 | NVIDIA B200 | sm_100 | probe, sampler, GPM |
 | NVIDIA B300 (Blackwell Ultra) | sm_103 | hardware suite; probe (1.20 TFLOP/s FP64, the datasheet figure); all ncu presets (ncu ≥ 2025.3) |
 | NVIDIA RTX 5090 | sm_120 | hardware suite; probe; all ncu presets |
-| NVIDIA RTX 4080 SUPER | sm_89 | hardware suite; probe. v0.8.0: hardware suite without its measured part (no Nsight Compute on that machine) |
+| NVIDIA RTX 4080 SUPER | sm_89 | hardware suite; probe. v0.8.0: hardware suite without its measured part (no Nsight Compute on that machine). v0.9.0: hardware suite with launch records |
 | AMD Instinct MI300X | gfx942 | rocprofv3 presets (`fp64`, `memory`, `issue`, `occupancy`, `l2`); `gpu_metrics` v1.6 / v1.9 decode and residencies; probe under the power cap |
 | AMD Instinct MI350X | gfx950 | v0.8.0: hardware suite (static views, a two-counter collection); by hand, outside the suite: the five rocprofv3 presets collect (`amd_active_clock_GHz` reads too high there), scratch and spill cross-checks of the static memory view |
 | AMD Radeon Pro W7900 | gfx1100 | hardware suite; `issue` and `occupancy` presets (the part has no FP64 / TA / TCP / TCC counters) |
