@@ -49,6 +49,15 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
   dynamic KA kernel over a multi-dimensional or small range, or with `prefer_blocks`, gets another size)
   or `:assumed` (256). Quote an occupancy with its source; for a dynamic kernel pass `ndrange` or record launches.
   Every source assumes no dynamic shared memory at launch.
+- **Recording launches is opt-in, all or nothing, and process-wide.** `compiled_kernels(f, b; launches = true)`
+  (CUDA) fills `ck.launches`; check `ck.recording.status` first: `:not_recorded` (with `reason`) means NO
+  launches, never a partial list. Other tasks' launches during `f` are in it. It steps aside under Nsight
+  Compute and inside `CUDA.@profile`; inside `f`, `CUDA.code_sass` / `@device_code_sass` / `CUDA.@metrics` /
+  `CUDA.@sample` throw, and `CUDA.@profile` is not supported: on the same task it takes the records (`:records_missing`), on
+  another task it waits until the recording ends (never make `f` wait for it). `:teardown_failed` stops all
+  later recordings in the process. It synchronizes the block's contexts before returning. Under
+  Nsight Compute take the block size from the collection: `kernel_resources(b, ck; block_size =
+  Int(hc.dispatches[i].resources["workgroup_size"]))`.
 - **Static counts are code, not execution.** `kernel_instruction_mix(...).total` includes cold
   exception paths; `.hot_loop.counts` is the per-iteration floor, nested loops counted once.
 - **`atomic_fallback` is not spill traffic.** It is the private/shared address-space path LLVM emits

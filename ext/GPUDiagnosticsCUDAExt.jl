@@ -31,7 +31,7 @@ _nvml() = NVML.Device(CUDA.uuid(CUDA.device()))
 # GPM counters depend on the device and driver
 # (Hopper+ and recent consumer drivers); the FEATURE is the sampler knowing how to ask.
 for f in (:devices, :device_props, :events, :telemetry, :telemetry_counters, :peak_flops, :fp64,
-        :kernel_inventory, :resources, :occupancy, :native_mix, :ir_mix, :hw_counters, :counter_window)
+        :kernel_inventory, :launch_records, :resources, :occupancy, :native_mix, :ir_mix, :hw_counters, :counter_window)
     @eval GD.supports(::CUDABackend, ::Val{$(QuoteNode(f))}) = true
 end
 
@@ -311,6 +311,462 @@ function GD.backend_predicted_block_size(b::CUDABackend, ck::GD.CompiledKernel{<
     fun = ck.kernel.fun
     return CUDA.context!(ck.kernel.ctx) do
         GD._ka_launch_block_size(b, ck, ndrange, n -> _CC.CUDAKernels.launch_threads(fun, b.prefer_blocks, n, typemax(Int)))
+    end
+end
+
+# ── Launch records (src/launch_records.jl hooks) ───────────────────────────────────────────
+# CUPTI's legacy activity API is process-wide: one pair of buffer callbacks and one set of enabled
+# record kinds for the whole process. CUDA.jl's wrapper of it (`CUPTI.ActivityConfig`, `enable!`)
+# keeps one global configuration and holds a lock for the whole block, so the recording uses the
+# API directly, with its own callbacks and buffers, plus a callback subscriber on the driver's launch
+# functions, and holds that same lock for its extent. The callback's correlation id joins each
+# kernel record to the function handle that was launched: kernel names alone are not unique (one
+# kernel compiled with two option sets, `@cuda name = …`, a method redefined in the block). The v2
+# subscriber API is not used: it refuses to start in a process that has used the legacy one, which
+# `CUDA.@profile` does. CUDA.jl's CUPTI module is looked up when a recording starts, behind
+# `isdefined`, so that a binding that moved makes the recording step aside instead of breaking the
+# extension's loading.
+_cupti() = getfield(CUDA, :CUPTI)
+
+# What the recording reads from CUDA.jl's CUPTI bindings, looked up when a recording starts.
+struct _CuptiLayout
+    launch_ids::Vector{UInt32}      # the driver launch functions the callback follows
+    ex_ids::NTuple{2, UInt32}       # cuLaunchKernelEx and its _ptsz variant
+    site::Int                       # offsets into CUpti_CallbackData
+    params::Int
+    context::Int
+    correlation::Int
+    api_enter::UInt32
+end
+const _LAUNCH_NAMES = (:CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel, :CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz,
+    :CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx, :CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz,
+    :CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel, :CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz)
+const _LAYOUT_NAMES = (_LAUNCH_NAMES..., :CUpti_CallbackData, :CUPTI_API_ENTER, :CUPTI_CB_DOMAIN_DRIVER_API,
+    :CUpti_SubscriberHandle, :CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, :CUPTI_ACTIVITY_FLAG_FLUSH_FORCED,
+    :CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED)
+function _cupti_layout(CUPTI::Module)
+    for n in _LAYOUT_NAMES
+        isdefined(CUPTI, n) || return "CUDA.jl's CUPTI module has no `$n`, which the recording reads"
+    end
+    T = CUPTI.CUpti_CallbackData
+    off = Int[]
+    for name in (:callbackSite, :functionParams, :context, :correlationId)
+        i = findfirst(==(name), fieldnames(T))
+        i === nothing && return "CUDA.jl's CUPTI.CUpti_CallbackData has no field `$name`, which the recording reads"
+        push!(off, Int(fieldoffset(T, i)))
+    end
+    ids = UInt32[UInt32(getfield(CUPTI, n)) for n in _LAUNCH_NAMES]
+    return _CuptiLayout(ids, (ids[3], ids[4]), off[1], off[2], off[3], off[4], UInt32(CUPTI.CUPTI_API_ENTER))
+end
+
+const _BUFFER_BYTES = 4 << 20    # one activity buffer: 16 912 kernel records of 248 B (CUDA 13.4)
+const _MAX_BUFFERS = 4096
+const _CHUNK = 1 << 16           # launch-callback entries per chunk, 16 B each
+const _MAX_CHUNKS = 4096
+const _MAX_CONTEXTS = 64
+
+# One recording. Everything the CUPTI callbacks write is preallocated here or comes from
+# malloc/calloc, so the callbacks create no Julia object.
+mutable struct _Recording
+    const buffers::Vector{UInt}                    # malloc'd activity buffers, in request order
+    const nbuffers::Threads.Atomic{Int}
+    const refused::Threads.Atomic{Int}             # buffer requests answered with NULL
+    const done::Vector{UInt}                       # completed buffers, their valid bytes and their sizes
+    const done_bytes::Vector{UInt}
+    const done_size::Vector{UInt}
+    const ndone::Threads.Atomic{Int}
+    const chunks::Vector{Threads.Atomic{UInt}}     # calloc'd (correlation id, function handle) entries
+    const nlaunches::Threads.Atomic{Int}           # launch callbacks counted, stored or not
+    const contexts::Vector{Threads.Atomic{UInt}}   # the contexts launches were made in
+    const ncontexts::Threads.Atomic{Int}
+    const context_overflow::Threads.Atomic{Int}    # contexts beyond _MAX_CONTEXTS
+    const layout::_CuptiLayout
+    const stopping::Threads.Atomic{Bool}           # set before the final flush: no buffer is handed out after it
+    subscriber::Ptr{Cvoid}
+    registered::Bool                               # the buffer callbacks are registered
+    enabled::Bool
+    origin::UInt64
+    finish::UInt64
+    dropped::Int
+    leftovers::Int                                 # completions of the flush at the start: another client's buffers
+end
+_Recording(layout::_CuptiLayout) = _Recording(zeros(UInt, _MAX_BUFFERS), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0),
+    zeros(UInt, _MAX_BUFFERS), zeros(UInt, _MAX_BUFFERS), zeros(UInt, _MAX_BUFFERS), Threads.Atomic{Int}(0),
+    [Threads.Atomic{UInt}(0) for _ in 1:_MAX_CHUNKS], Threads.Atomic{Int}(0),
+    [Threads.Atomic{UInt}(0) for _ in 1:_MAX_CONTEXTS], Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), layout,
+    Threads.Atomic{Bool}(false), C_NULL, false, false, 0, 0, 0, 0)
+
+const _ACTIVE = Ref{Union{Nothing, _Recording}}(nothing)   # what the callbacks write into
+const _BUSY = Threads.Atomic{Bool}(false)                  # one recording at a time in the process
+const _POISON = Ref{Union{Nothing, String}}(nothing)       # set after a failed stop: no recording starts again
+# For the hardware suite only: make the guard step aside, or a stop report a failure.
+const _TEST_STEP_ASIDE = Ref{Union{Nothing, Tuple{Symbol, String}}}(nothing)
+const _TEST_STOP_FAILURE = Ref(false)
+
+# CUPTI asks for a buffer to write activity records into. It called this inside a launch, on the
+# launching thread, in every request seen (one RTX 4080 SUPER, CUPTI 2026.3.1); the driver is in the
+# middle of a call there, so it creates no Julia object: the buffer comes from malloc and its address
+# goes into a preallocated slot. A NULL buffer makes CUPTI drop the records, which its dropped count
+# reports: past _MAX_BUFFERS, when malloc fails, and once the recording is stopping (a buffer handed
+# out during or after the final flush would stay with CUPTI).
+function _cupti_buffer_requested(dest::Ptr{Ptr{UInt8}}, size::Ptr{Csize_t}, maxrecords::Ptr{Csize_t})
+    r = _ACTIVE[]
+    p = C_NULL
+    if r !== nothing && !r.stopping[]
+        i = Threads.atomic_add!(r.nbuffers, 1) + 1
+        if i <= length(r.buffers)
+            p = Libc.malloc(_BUFFER_BYTES)
+            p == C_NULL || (@inbounds r.buffers[i] = UInt(p))
+        end
+        p == C_NULL && Threads.atomic_add!(r.refused, 1)
+    end
+    unsafe_store!(dest, Ptr{UInt8}(p))
+    unsafe_store!(size, p == C_NULL ? Csize_t(0) : Csize_t(_BUFFER_BYTES))
+    unsafe_store!(maxrecords, Csize_t(0))
+    return
+end
+
+# CUPTI hands back a buffer it filled, on one of its own threads, not a Julia one (every completion
+# seen on one RTX 4080 SUPER, those of cuptiActivityFlushAll included; Julia adopts the thread for
+# the call). Only the address and the valid size are stored, in preallocated slots; whether the
+# recording allocated that buffer is checked when the records are read.
+function _cupti_buffer_completed(::Ptr{Cvoid}, ::UInt32, buf::Ptr{UInt8}, size::Csize_t, valid::Csize_t)
+    r = _ACTIVE[]
+    r === nothing && return
+    i = Threads.atomic_add!(r.ndone, 1) + 1
+    if i <= length(r.done)
+        @inbounds r.done[i] = UInt(buf)
+        @inbounds r.done_bytes[i] = UInt(valid)
+        @inbounds r.done_size[i] = UInt(size)
+    end
+    return
+end
+
+# CUPTI calls this inside the driver's launch functions, at their entry, on the thread that launches:
+# the launching task's. It counts the launch, stores the correlation id and the function handle, and
+# notes the context; the only allocation is a calloc'd chunk once per _CHUNK launches.
+function _cupti_launch(::Ptr{Cvoid}, ::UInt32, cbid::UInt32, data::Ptr{Cvoid})
+    r = _ACTIVE[]
+    r === nothing && return
+    lay = r.layout
+    unsafe_load(Ptr{UInt32}(data + lay.site)) == lay.api_enter || return
+    params = unsafe_load(Ptr{Ptr{Cvoid}}(data + lay.params))
+    # The driver's parameter structs (CUPTI's generated_cuda_meta.h): cuLaunchKernelEx(_ptsz)_params
+    # is {const CUlaunchConfig *config; CUfunction f; …}, the other launch functions' start with f.
+    # The join checks that the records read and these handles agree on the names of recorded kernels.
+    fun = unsafe_load(Ptr{UInt64}(params + (cbid == lay.ex_ids[1] || cbid == lay.ex_ids[2] ? 8 : 0)))
+    corr = unsafe_load(Ptr{UInt32}(data + lay.correlation))
+    i = Threads.atomic_add!(r.nlaunches, 1)
+    c = i ÷ _CHUNK + 1
+    base = c <= length(r.chunks) ? _chunk!(r.chunks[c]) : UInt(0)
+    if base != 0     # no room: the entry is missing, and the join sees fewer entries than launches
+        p = Ptr{UInt64}(base + 16 * (i % _CHUNK))
+        unsafe_store!(p + 8, fun)
+        unsafe_store!(p, UInt64(corr) | (UInt64(1) << 32))   # bit 32: the entry is written
+    end
+    _note_context!(r, UInt(unsafe_load(Ptr{Ptr{Cvoid}}(data + lay.context))))
+    return
+end
+
+function _chunk!(slot::Threads.Atomic{UInt})
+    base = slot[]
+    base == 0 || return base
+    p = UInt(Libc.calloc(_CHUNK, 16))
+    p == 0 && return UInt(0)
+    old = Threads.atomic_cas!(slot, UInt(0), p)
+    old == 0 && return p
+    Libc.free(Ptr{Cvoid}(p))   # another launch made it first
+    return old
+end
+
+# A context two launches note at once can take two slots; `_contexts` reads them deduplicated.
+function _note_context!(r::_Recording, ctx::UInt)
+    n = min(r.ncontexts[], length(r.contexts))
+    for j in 1:n
+        r.contexts[j][] == ctx && return
+    end
+    j = Threads.atomic_add!(r.ncontexts, 1) + 1
+    if j <= length(r.contexts)
+        r.contexts[j][] = ctx
+    else
+        Threads.atomic_add!(r.context_overflow, 1)
+    end
+    return
+end
+_contexts(r::_Recording) = unique!(filter!(!=(0), [r.contexts[j][] for j in 1:min(r.ncontexts[], length(r.contexts))]))
+
+_cupti_timestamp(CUPTI::Module) = (t = Ref{UInt64}(0); CUPTI.cuptiGetTimestamp(t); t[])
+_dropped_records(CUPTI::Module) = (d = Ref{Csize_t}(0); CUPTI.cuptiActivityGetNumDroppedRecords(C_NULL, UInt32(0), d); Int(d[]))
+
+# The runtime's name of a recorded kernel's function (one the package holds, so its handle is valid).
+function _function_name(h::UInt64)
+    name = Ref{Cstring}(C_NULL)
+    _CC.unchecked_cuFuncGetName(name, _CC.CUfunction(h)) == _CC.CUDA_SUCCESS && name[] != C_NULL || return nothing
+    return unsafe_string(name[])
+end
+
+GD.backend_kernel_function(k::RecordedKernel) = (h = UInt64(UInt(k.fun.handle)); (; handle = h, name = something(_function_name(h), "")))
+
+# The CUDA.jl internals the recording reads. A missing one makes it step aside, not run unguarded.
+const _CUPTI_NAMES = (:libcupti, :can_profile, :activity_config, :activity_lock, :callback_lock, :ActivityConfig,
+    :process, :CUPTIError, :cuptiSubscribe, :cuptiEnableCallback, :cuptiUnsubscribe, :cuptiActivityRegisterCallbacks,
+    :cuptiActivityEnable, :cuptiActivityDisable, :cuptiActivityFlushAll, :cuptiActivityGetNumDroppedRecords, :cuptiGetTimestamp)
+const _ACTIVITY_CONFIG_FIELDS = (:activity_kinds, :available_buffers, :active_buffers, :results)
+
+function _launch_guard()
+    _POISON[] === nothing || return (:teardown_failed, _POISON[])
+    _TEST_STEP_ASIDE[] === nothing || return _TEST_STEP_ASIDE[]
+    p = GD.profiler_attached()
+    p === nothing || return (:profiler_attached, "the process runs under a profiler ($p), which holds CUPTI")
+    isdefined(CUDA, :CUPTI) || return (:cupti_unavailable, "CUDA.jl has no CUPTI module")
+    CUPTI = _cupti()
+    for name in _CUPTI_NAMES
+        isdefined(CUPTI, name) || return (:cupti_unavailable, "CUDA.jl's CUPTI module has no `$name`, which the recording reads")
+    end
+    for name in (:unchecked_cuFuncGetName, :CUfunction, :CUcontext, :CUDA_SUCCESS)
+        isdefined(_CC, name) || return (:cupti_unavailable, "CUDA.jl's CUDACore has no `$name`, which the recording reads")
+    end
+    fieldnames(CUPTI.ActivityConfig) == _ACTIVITY_CONFIG_FIELDS ||
+        return (:cupti_unavailable, "CUDA.jl's CUPTI.ActivityConfig has other fields than the recording reads")
+    CUPTI.can_profile() || return (:cupti_unavailable, "CUPTI.can_profile() is false: no profiling access on this system")
+    CUPTI.activity_config[] === nothing ||
+        return (:cupti_in_use, "CUDA.jl's own CUPTI tracing is active (CUDA.@profile or CUPTI.enable!)")
+    islocked(CUPTI.callback_lock) &&
+        return (:cupti_in_use, "CUDA.jl's CUPTI callback subscriber is active (CUDA.code_sass or CUDA.@device_code_sass)")
+    return nothing
+end
+
+# Start; on a CUPTI refusal stop what started and return (reason, detail, what the stop failed).
+function _cupti_start!(r::_Recording, CUPTI::Module)
+    _ACTIVE[] = r
+    try
+        sub = Ref{CUPTI.CUpti_SubscriberHandle}(C_NULL)
+        CUPTI.cuptiSubscribe(sub, @cfunction(_cupti_launch, Cvoid, (Ptr{Cvoid}, UInt32, UInt32, Ptr{Cvoid})), C_NULL)
+        r.subscriber = Ptr{Cvoid}(sub[])
+        for id in r.layout.launch_ids
+            CUPTI.cuptiEnableCallback(UInt32(1), r.subscriber, CUPTI.CUPTI_CB_DOMAIN_DRIVER_API, id)
+        end
+        CUPTI.cuptiActivityRegisterCallbacks(
+            @cfunction(_cupti_buffer_requested, Cvoid, (Ptr{Ptr{UInt8}}, Ptr{Csize_t}, Ptr{Csize_t})),
+            @cfunction(_cupti_buffer_completed, Cvoid, (Ptr{Cvoid}, UInt32, Ptr{UInt8}, Csize_t, Csize_t)))
+        r.registered = true
+        # A buffer CUPTI still holds for an earlier client comes back now, before this recording's records
+        # can go into it. Seen after a `CUDA.@profile` on another task: CUDA.jl's callback had handed out a
+        # buffer for driver API records of this thread, and its own flush did not take it back. Such
+        # buffers are neither read nor freed.
+        CUPTI.cuptiActivityFlushAll(CUPTI.CUPTI_ACTIVITY_FLAG_FLUSH_FORCED)
+        r.leftovers = min(r.ndone[], length(r.done))
+        _dropped_records(CUPTI)   # the count resets on read: what an earlier client left is not this recording's
+        CUPTI.cuptiActivityEnable(CUPTI.CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL)
+        r.enabled = true
+        r.origin = _cupti_timestamp(CUPTI)   # after the enable: the block's wall time starts with f
+        return nothing
+    catch err
+        err isa CUPTI.CUPTIError || rethrow()
+        stop_failed = _cupti_stop!(r, CUPTI)   # the same state as after a normal stop
+        _ACTIVE[] = nothing
+        reason = err.code == CUPTI.CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED ? :cupti_in_use : :cupti_unavailable
+        return (reason, "CUPTI did not start: " * sprint(showerror, err), stop_failed)
+    end
+end
+
+# Stop: disable the records, stop the launch callbacks, flush every buffer (the forced flush returns
+# incomplete ones too), read the dropped count. The buffer callbacks stay registered (CUPTI has no
+# call to remove them) and are inert without a recording: they hand out no buffer. Never throws;
+# returns what failed, or `nothing`.
+function _cupti_stop!(r::_Recording, CUPTI::Module)
+    r.stopping[] = true
+    failed = String[]
+    attempt(f, what) = try
+        f()
+    catch err
+        push!(failed, what * ": " * sprint(showerror, err))
+    end
+    r.enabled && attempt(() -> CUPTI.cuptiActivityDisable(CUPTI.CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL), "cuptiActivityDisable")
+    r.enabled = false
+    r.subscriber == C_NULL || attempt(() -> CUPTI.cuptiUnsubscribe(r.subscriber), "cuptiUnsubscribe")
+    r.subscriber = C_NULL
+    if r.registered
+        attempt(() -> CUPTI.cuptiActivityFlushAll(CUPTI.CUPTI_ACTIVITY_FLAG_FLUSH_FORCED), "cuptiActivityFlushAll")
+        attempt(() -> (r.dropped = _dropped_records(CUPTI)), "cuptiActivityGetNumDroppedRecords")
+    end
+    _TEST_STOP_FAILURE[] && push!(failed, "a stop failure forced by the hardware suite")
+    return isempty(failed) ? nothing : join(failed, "; ")
+end
+
+# The completions after the flush at the start (by position: a leftover's address may have been
+# reused since), and the buffers of this recording among them.
+_completed(r::_Recording) = (r.leftovers + 1):min(r.ndone[], length(r.done))
+_returned(r::_Recording) = Set(r.done[i] for i in _completed(r))
+_unreturned(r::_Recording) = (ret = _returned(r);
+    count(i -> r.buffers[i] != 0 && !(r.buffers[i] in ret), 1:min(r.nbuffers[], length(r.buffers))))
+
+# Frees the buffers CUPTI handed back to this recording. One it did not hand back may still be
+# CUPTI's (or went to another client's callbacks, when a `CUDA.@profile` inside `f` registered its
+# own): it is left allocated, so that no record is ever written into freed memory.
+function _free!(r::_Recording)
+    returned = _returned(r)
+    for i in 1:min(r.nbuffers[], length(r.buffers))
+        r.buffers[i] in returned && Libc.free(Ptr{Cvoid}(r.buffers[i]))
+        r.buffers[i] = 0
+    end
+    for c in r.chunks
+        c[] == 0 || Libc.free(Ptr{Cvoid}(c[]))
+        c[] = 0
+    end
+    return nothing
+end
+
+# After a failed stop CUPTI may still own the buffers and the subscriber: leak them, keep the slot
+# closed, and make every later recording step aside (`GPUDiagnostics._teardown_policy`).
+function _release!(r::_Recording, stop_failed)
+    policy = GD._teardown_policy(stop_failed)
+    policy.poison === nothing || (_POISON[] = policy.poison)
+    policy.free_buffers && _free!(r)
+    policy.release_slot && (_BUSY[] = false)
+    return nothing
+end
+
+# Wait for every context the block launched in (a record flushed before its kernel ended has no
+# timestamps), also when one of them throws; returns the first error, or `nothing`.
+function _synchronize(r::_Recording)
+    first_error = nothing
+    for h in _contexts(r)
+        try
+            CUDA.context!(() -> CUDA.device_synchronize(), unsafe_wrap(CuContext, _CC.CUcontext(h)))
+        catch err
+            first_error === nothing && (first_error = err)
+        end
+    end
+    return first_error
+end
+
+# The kernel records of the buffers this recording allocated, through CUDA.jl's reader
+# (`CUPTI.process` picks the record struct of the CUDA runtime in use).
+function _records(r::_Recording, CUPTI::Module)
+    results = Any[(C_NULL, UInt32(0), Ptr{UInt8}(r.done[i]), Csize_t(_BUFFER_BYTES), Csize_t(r.done_bytes[i])) for i in _completed(r)]
+    kind = CUPTI.CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL
+    cfg = CUPTI.ActivityConfig([kind], Vector{UInt8}[], Vector{UInt8}[], results)
+    out = GD._RecordRow[]
+    CUPTI.process(cfg) do _, _, rec
+        rec.kind == kind || return
+        timed = !(rec.start == 0 && rec._end == 0)
+        push!(out, (; corr = UInt32(rec.correlationId), name = rec.name == C_NULL ? "" : unsafe_string(rec.name),
+            device = Int(rec.deviceId) + 1, stream = Int(rec.streamId),
+            block = (Int(rec.blockX), Int(rec.blockY), Int(rec.blockZ)), grid = (Int(rec.gridX), Int(rec.gridY), Int(rec.gridZ)),
+            start_ns = timed ? Int64(rec.start) - Int64(r.origin) : Int64(0),
+            end_ns = timed ? Int64(rec._end) - Int64(r.origin) : Int64(0)))
+    end
+    return out
+end
+
+# Buffers completed during the block that the recording did not allocate (or more completions than
+# slots), with the size each was handed to CUPTI with (this recording's are _BUFFER_BYTES; CUDA.jl's
+# own are 8 MiB).
+function _foreign_buffers(r::_Recording)
+    owned = Set(r.buffers[i] for i in 1:min(r.nbuffers[], length(r.buffers)) if r.buffers[i] != 0)
+    foreign = [Int(r.done_size[i]) for i in _completed(r) if !(r.done[i] in owned)]
+    return length(foreign) + max(r.ndone[] - length(r.done), 0), foreign
+end
+
+# (correlation id, function handle) of every launch callback that stored its entry
+function _launch_entries(r::_Recording)
+    entries = Tuple{UInt32, UInt64}[]
+    for i in 0:(min(r.nlaunches[], _CHUNK * length(r.chunks)) - 1)
+        base = r.chunks[i ÷ _CHUNK + 1][]
+        base == 0 && continue
+        p = Ptr{UInt64}(base + 16 * (i % _CHUNK))
+        w = unsafe_load(p)
+        (w >> 32) & 1 == 1 && push!(entries, (UInt32(w & 0xffffffff), unsafe_load(p + 8)))
+    end
+    return entries
+end
+
+const _NO_RECORDS = GD._RecordRow[]
+const _NO_ENTRIES = Tuple{UInt32, UInt64}[]
+_capture(value, reason, detail, wall_s) = (; value, ran = false, reason, detail = String(detail), wall_s, block_ns = Int64(0),
+    records = _NO_RECORDS, callbacks = _NO_ENTRIES, ncallbacks = 0, dropped = 0, unreturned = 0)
+_unrecorded(f, reason, detail) = (t0 = time_ns(); value = f(); _capture(value, reason, detail, (time_ns() - t0) / 1.0e9))
+
+# Compiled into the package image: the callbacks and the synchronization run inside the recorded
+# block, where their first-call compilation would count as time outside any kernel.
+precompile(_cupti_launch, (Ptr{Cvoid}, UInt32, UInt32, Ptr{Cvoid}))
+precompile(_cupti_buffer_requested, (Ptr{Ptr{UInt8}}, Ptr{Csize_t}, Ptr{Csize_t}))
+precompile(_cupti_buffer_completed, (Ptr{Cvoid}, UInt32, Ptr{UInt8}, Csize_t, Csize_t))
+precompile(_synchronize, (_Recording,))
+precompile(_cupti_timestamp, (Module,))
+
+function GD.backend_record_launches(f, ::CUDABackend)
+    why = _launch_guard()
+    why === nothing || return _unrecorded(f, why...)
+    CUPTI = _cupti()
+    layout = _cupti_layout(CUPTI)
+    layout isa String && return _unrecorded(f, :cupti_unavailable, layout)
+    r = _Recording(layout)            # before the slot is taken: a failure here leaves it free
+    Threads.atomic_cas!(_BUSY, false, true) && return _unrecorded(f, :nested, "another recording with launches is active in this process")
+    # CUDA.jl's own tracing holds this lock for its extent: holding it closes the race with a
+    # `CUDA.@profile` that starts on another task after the guard looked. `islocked` first, as in
+    # CUDA.jl's metrics session: the lock is reentrant, and a holder on this task is refused too.
+    if islocked(CUPTI.activity_lock) || !trylock(CUPTI.activity_lock)
+        _BUSY[] = false
+        return _unrecorded(f, :cupti_in_use, "CUDA.jl's CUPTI lock is held (CUDA.@profile or CUPTI.enable! is running)")
+    end
+    refused = try
+        _cupti_start!(r, CUPTI)
+    catch
+        stop_failed = _cupti_stop!(r, CUPTI)
+        _ACTIVE[] = nothing
+        unlock(CUPTI.activity_lock)
+        _release!(r, stop_failed)
+        rethrow()
+    end
+    if refused !== nothing           # f runs once, outside the recording, with the slot free again
+        reason, detail, stop_failed = refused
+        unlock(CUPTI.activity_lock)
+        _release!(r, stop_failed)
+        stop_failed === nothing || (reason = :teardown_failed; detail *= "; then stopping failed: " * stop_failed)
+        return _unrecorded(f, reason, detail)
+    end
+    stop_failed = nothing
+    try
+        local value
+        synced = false
+        try
+            value = f()
+            synced = true
+            sync_error = _synchronize(r)
+            sync_error === nothing || throw(sync_error)
+            r.finish = _cupti_timestamp(CUPTI)
+        finally
+            # When f threw, its kernels may still run: wait for them before the forced flush hands the
+            # buffers back. Its exception, not this wait's, is the one that propagates.
+            synced || _synchronize(r)
+            stop_failed = _cupti_stop!(r, CUPTI)
+            _ACTIVE[] = nothing
+        end
+        wall_s = (r.finish - r.origin) / 1.0e9
+        stop_failed === nothing || return _capture(value, :teardown_failed, stop_failed, wall_s)
+        overflow = r.context_overflow[]
+        overflow > 0 && return _capture(value, :too_many_contexts,
+            "the block launched in more than $_MAX_CONTEXTS contexts; $overflow were not waited for", wall_s)
+        nforeign, sizes = _foreign_buffers(r)
+        nforeign > 0 && return _capture(value, :foreign_buffer,
+            "$nforeign completed buffers were not this recording's (sizes in bytes: $(join(sizes, ", ")); " *
+            "this recording's are $_BUFFER_BYTES; $(r.nbuffers[]) handed out)", wall_s)
+        records = try
+            _records(r, CUPTI)
+        catch err
+            return _capture(value, :records_unreadable, "CUDA.jl's reader rejected a record: " * sprint(showerror, err), wall_s)
+        end
+        dropped = r.dropped > 0 ? r.dropped : r.refused[]
+        n = r.leftovers
+        note = n == 0 ? "" : "$n buffer$(n == 1 ? "" : "s") another CUPTI client had left with CUPTI " *
+            "$(n == 1 ? "was" : "were") flushed out at the start, not read"
+        return (; value, ran = true, reason = nothing, detail = note, wall_s, block_ns = Int64(r.finish - r.origin), records,
+            callbacks = _launch_entries(r), ncallbacks = r.nlaunches[], dropped, unreturned = _unreturned(r))
+    finally
+        unlock(CUPTI.activity_lock)
+        _release!(r, stop_failed)
     end
 end
 

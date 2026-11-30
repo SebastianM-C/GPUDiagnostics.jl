@@ -187,7 +187,7 @@ function Base.show(io::IO, ::MIME"text/plain", r::KernelResources)
 end
 
 """
-    compiled_kernels(f, backend; pattern = nothing) -> Vector{CompiledKernel}
+    compiled_kernels(f, backend; pattern = nothing, launches = false) -> Vector{CompiledKernel}
 
 Run `f()` and return the kernels the vendor runtime looked up while it ran, in the order they
 were first seen, one entry per kernel and device (the extension's `ck.kernel` carries the CUDA
@@ -210,10 +210,59 @@ time a workload outside the block, not inside it. Recordings do not nest: a `com
 or `@device_code_*` inside `f` replaces the outer hook for its own extent, and the outer
 recording misses the kernels looked up there.
 The CPU backend compiles nothing: `f` runs and the result is empty. Pass entries to
-[`kernel_resources`](@ref) or [`kernel_instruction_mix`](@ref)."""
-function compiled_kernels(f, backend::KA.Backend; pattern::Union{Regex, AbstractString, Nothing} = nothing)
+[`kernel_resources`](@ref) or [`kernel_instruction_mix`](@ref).
+
+`launches = true` (backends with the `:launch_records` capability: CUDA) also records every launch
+`f` makes, into each entry's `launches` ([`KernelLaunch`](@ref): block, grid, device-side start and
+duration, stream, device) and the shared `recording` ([`LaunchRecording`](@ref)). It turns on
+CUPTI's activity tracing in the process for the extent of `f`, with a callback on every kernel
+launch, and then:
+
+- before `f`, it steps aside (runs `f` once, unrecorded, and says why) when a profiler is attached
+  ([`profiler_attached`](@ref): Nsight Compute holds CUPTI for itself), when CUDA.jl's own CUPTI
+  tracing is active (inside `CUDA.@profile`), when another recording with launches is active, or
+  when CUPTI refuses to start;
+- after `f`, it synchronizes every CUDA context the block launched in, so the call returns only
+  once every kernel of the block has finished, and an asynchronous kernel error surfaces here;
+- each record is joined to the function that was launched through the correlation id of the launch
+  callback. As a check that the records and the callbacks were read sanely, a record joined to a
+  recorded kernel must carry that kernel's name, and a record joined to another function must not
+  carry the name of a recorded kernel; names are not unique, so this does not prove which function
+  ran. Any dropped record, launch without a record, record of a recorded kernel without a launch,
+  failed check or interval outside the block makes the whole recording `:not_recorded`, with a
+  warning and the reason in `recording`: never a partial list. Launches of functions no entry holds
+  (vendor library kernels) are listed in `recording.unmatched` under the name in their record.
+
+The recording is process-wide: launches other tasks make while `f` runs are in it too, attributed
+to the recorded kernel they launched (when `f` looked it up) or listed in `unmatched`, and the
+recording's wall and busy time are the process's during `f`. Launches through an API the launch
+callback does not follow (a CUDA graph) are not followed: their records come without a callback, and
+the contexts only they launched in are not waited for.
+
+It is off by default ([`LAUNCHES_DEFAULT`](@ref)): nothing can detect beforehand that code inside
+the block uses CUPTI itself (`CUDA.code_sass` or `CUDA.@device_code_sass` inside `f` then throws
+`CUPTIError` code 39 in that code), or that another CUPTI client in the process loses its records
+while the recording runs. The recording holds CUDA.jl's CUPTI lock for its extent, and a
+`CUDA.@profile` inside `f` is not supported: on the same task it runs and takes the records (the
+recording is then `:records_missing`, and its buffers stay allocated), on another task it waits until
+the recording ends (so `f` must not wait for it); a later recording is not affected. `CUDA.@metrics`
+or `CUDA.@sample` inside `f` throw. A recording that registered CUPTI's
+buffer callbacks, also one CUPTI then refused, leaves them registered (CUPTI cannot remove them) and
+inert: a later client of CUPTI's activity API that registers none of its own gets no buffers (CUDA.jl
+registers its own). A failed stop leaves the buffers allocated, and every later recording in the
+process steps aside (`:teardown_failed`). Its cost and its effect on the kernels are measured in the
+resource report docs. Under Nsight Compute nothing is recorded; take the block size of the same launch
+from the collection instead."""
+function compiled_kernels(f, backend::KA.Backend; pattern::Union{Regex, AbstractString, Nothing} = nothing,
+        launches::Bool = LAUNCHES_DEFAULT)
     _require(backend, :kernel_inventory, :compiled_kernels)
-    ks = backend_record_kernels(f, backend)
+    if launches
+        _require(backend, :launch_records, :compiled_kernels)
+        ks, rec = _record_launches(f, backend)
+        rec.status === :recorded || @warn "compiled_kernels: launches not recorded ($(rec.reason)): $(rec.detail)"
+    else
+        ks = backend_record_kernels(f, backend)
+    end
     pattern === nothing && return ks
     return filter(k -> occursin(pattern, k.name) || occursin(pattern, k.signature), ks)
 end

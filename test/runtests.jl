@@ -658,6 +658,110 @@ end
         @test occursin("not recorded", sprint(show, LaunchRecording(:not_recorded, :nested, "", 0.0, 0, Pair{String, KernelLaunch}[], missing, missing)))
     end
 
+    @testset "launch records: the join and its checks, on synthetic records" begin
+        row(corr, name, start, stop; block = (256, 1, 1)) = GPUDiagnostics._RecordRow((UInt32(corr), name, 1, 7, block, (4, 1, 1), Int64(start), Int64(stop)))
+        fns = [(; handle = UInt64(0x10), name = "k1"), (; handle = UInt64(0x20), name = "k2"), (; handle = UInt64(0x50), name = "k5")]
+        kernels = [CompiledKernel(fn.name, "sig", nothing, fn.handle) for fn in fns]
+        cbs(ps...) = Tuple{UInt32, UInt64}[(UInt32(c), UInt64(h)) for (c, h) in ps]
+        # a 10 µs block: k1 twice, k2 once, a library function (handle 0x90, which no entry holds), a
+        # record without a callback (a graph launch), and a record from before the recording started
+        good() = (; value = kernels, ran = true, reason = nothing, detail = "", wall_s = 1.0e-5, block_ns = Int64(10_000),
+            records = [row(2, "k1", 3000, 5000; block = (128, 1, 1)), row(1, "k1", 1000, 2000), row(3, "k2", 2500, 2600),
+                row(4, "libk", 4000, 4100), row(99, "graph", 4500, 4600), row(100, "k1", -500, -100)],
+            callbacks = cbs(1 => 0x10, 2 => 0x10, 3 => 0x20, 4 => 0x90), ncallbacks = 4, dropped = 0, unreturned = 0)
+        with(cap; kw...) = merge(cap, values(kw))
+        addrec(cap, rs...) = with(cap; records = vcat(cap.records, rs...))
+        addcb(cap, ps...) = with(cap; callbacks = vcat(cap.callbacks, cbs(ps...)), ncallbacks = cap.ncallbacks + length(ps))
+        assemble(cap, f = fns) = GPUDiagnostics._assemble_launches(cap.value, f, cap)
+        ks, rec = assemble(good())
+        @test rec.status === :recorded && rec.reason === nothing && all(k -> k.recording === rec, ks)
+        @test [length(k.launches) for k in ks] == [2, 1, 0]          # k5 compiled, never launched: recorded, empty
+        l1, l2 = ks[1].launches                                       # in start order
+        @test l1.start_s ≈ 1.0e-6 && l1.duration_s ≈ 1.0e-6 && l2.block == (128, 1, 1) && l1.stream == 7 && l1.device == 1
+        @test first.(rec.unmatched) == ["libk", "graph"]              # named by their records
+        @test rec.wall_s == 1.0e-5 && rec.launches == 5
+        # intervals (µs): k1 1-2 and 3-5, k2 2.5-2.6, libk 4-4.1, graph 4.5-4.6: busy 1-2, 2.5-2.6, 3-5
+        @test rec.busy_s ≈ 3.1e-6 && rec.kernel_s ≈ 3.3e-6 && ismissing(last(assemble(with(good(); dropped = 1))).busy_s)
+        reasons = Set{Symbol}()
+        notrec(cap, f = fns) = (r = last(assemble(cap, f)); push!(reasons, something(r.reason, :none)); (r.status, something(r.reason, :none)))
+        @test notrec(with(good(); ran = false, reason = :profiler_attached, detail = "ncu")) == (:not_recorded, :profiler_attached)
+        ks0, rec0 = assemble(with(good(); ran = false, reason = :cupti_in_use, detail = "x"), nothing)
+        @test all(k -> k.launches === nothing && k.recording === rec0, ks0) && rec0.detail == "x" && rec0.launches == 0
+        @test notrec(with(good(); dropped = 12)) == (:not_recorded, :records_dropped)
+        # the launch callbacks are counted apart from the entries they store
+        @test notrec(with(good(); ncallbacks = 5)) == (:not_recorded, :records_missing)
+        @test occursin("1 of 5 launch callbacks", last(assemble(with(good(); ncallbacks = 5))).detail)
+        @test notrec(addcb(good(), 5 => 0x20)) == (:not_recorded, :records_missing)          # a launch without a record
+        @test occursin("1 of 5 launches have no record", last(assemble(addcb(good(), 5 => 0x20))).detail)
+        # buffers that did not come back say that another tracing client took them, only next to missing records
+        taken = last(assemble(with(addcb(good(), 5 => 0x20); unreturned = 1)))
+        @test taken.reason === :records_missing && occursin("1 of the recording's buffers was not handed back to it: another CUPTI client took it", taken.detail)
+        @test notrec(with(good(); unreturned = 1)) == (:recorded, :none)
+        @test last(assemble(with(good(); detail = "a note"))).detail == "a note"     # a recorded recording keeps its note
+        @test notrec(addcb(good(), 3 => 0x20)) == (:not_recorded, :join_mismatch)            # two callbacks, one id
+        @test notrec(addcb(addrec(good(), row(6, "k5", 6000, 6100)), 6 => 0x50)) == (:recorded, :none)   # and a well-formed extra
+        # the sanity check on names: only the recorded kernels' own functions are named
+        @test notrec(good(), [fns[1], (; handle = UInt64(0x20), name = "other"), fns[3]]) == (:not_recorded, :join_mismatch)
+        @test notrec(addcb(addrec(good(), row(7, "k2", 6000, 6100)), 7 => 0x91)) == (:not_recorded, :join_mismatch)
+        @test notrec(addrec(good(), row(1, "k1", 1000, 2000))) == (:not_recorded, :join_mismatch)  # two records, one id
+        @test notrec(addrec(good(), row(77, "k2", 4700, 4800))) == (:not_recorded, :records_unattributed)
+        @test notrec(with(good(); records = vcat(good().records[2:end], row(2, "k1", 0, 0)))) == (:not_recorded, :timestamps_missing)
+        # times: a matched record lies inside the block, start before end; so does one without a callback
+        bad(r) = with(good(); records = vcat(filter(x -> x.corr != r.corr, good().records), r))
+        for r in (row(3, "k2", 2600, 2500), row(3, "k2", 2500, 10_001), row(3, "k2", -1, 2600), row(99, "graph", 4500, 12_000))
+            @test notrec(bad(r)) == (:not_recorded, :timestamps_invalid)
+        end
+        @test notrec(bad(row(3, "k2", 0, 10_000))) == (:recorded, :none)                     # the bounds themselves
+        @test notrec(bad(row(100, "k1", -500, 20_000))) == (:recorded, :none)                # from before the block: not its own
+        @test setdiff(reasons, [:none]) ⊆ first.(LAUNCH_NOT_RECORDED_REASONS)
+        @test length(LAUNCH_NOT_RECORDED_REASONS) == length(unique(first.(LAUNCH_NOT_RECORDED_REASONS)))
+        @test isbitstype(KernelLaunch) && sizeof(KernelLaunch) == 80     # the per-launch size the docs state
+        # whatever records pass the checks, the block's figures stay inside their definitions
+        lcg = Ref(UInt64(12345))
+        next(n) = (lcg[] = lcg[] * 6364136223846793005 + 1442695040888963407; Int((lcg[] >> 33) % n))
+        for trial in 1:200
+            n = 1 + next(6)
+            recs = [(s = next(10_001); row(i, "k1", s, s + next(10_001 - s))) for i in 1:n]
+            cap = with(good(); records = recs, callbacks = cbs((i => 0x10 for i in 1:n)...), ncallbacks = n)
+            r = last(assemble(cap))
+            @test r.status === :recorded && 0 <= r.busy_s <= r.wall_s && r.busy_s <= r.kernel_s + 1.0e-15
+        end
+        @test GPUDiagnostics._teardown_policy(nothing) == (; free_buffers = true, release_slot = true, poison = nothing)
+        torn = GPUDiagnostics._teardown_policy("cuptiActivityFlushAll: CUPTIError")
+        @test !torn.free_buffers && !torn.release_slot && occursin("cuptiActivityFlushAll: CUPTIError", torn.poison) &&
+            occursin("no recording starts again", torn.poison)
+
+        # compiled_kernels(…; launches = true) on a backend that declares :launch_records
+        struct FakeLaunchGPU <: Backend end
+        for f in (:kernel_inventory, :launch_records, :resources)
+            @eval GPUDiagnostics.supports(::FakeLaunchGPU, ::Val{$(QuoteNode(f))}) = true
+        end
+        CAPTURE = Ref{Any}(good())
+        KERNELS = Ref{Any}(kernels)
+        asked_fn = Ref(0)
+        MISSING_INTERNALS = Ref(false)
+        GPUDiagnostics.backend_record_kernels(f, ::FakeLaunchGPU) = (f(); KERNELS[])
+        GPUDiagnostics.backend_record_launches(f, ::FakeLaunchGPU) = merge(CAPTURE[], (; value = f()))
+        GPUDiagnostics.backend_kernel_function(h::UInt64) = (MISSING_INTERNALS[] && error("the backend's internals are missing");
+            asked_fn[] += 1; only(fn for fn in fns if fn.handle == h))
+        ran = Ref(0)
+        ks = compiled_kernels(() -> (ran[] += 1), FakeLaunchGPU(); launches = true)
+        @test ran[] == 1 && [length(k.launches) for k in ks] == [2, 1, 0] && asked_fn[] == 3
+        @test [k.name for k in compiled_kernels(() -> nothing, FakeLaunchGPU(); launches = true, pattern = "k2")] == ["k2"]
+        @test all(k -> k.launches === nothing && k.recording === nothing, compiled_kernels(() -> nothing, FakeLaunchGPU()))
+        CAPTURE[] = with(good(); dropped = 3)
+        ks = @test_logs (:warn, r"launches not recorded \(records_dropped\)") compiled_kernels(() -> nothing, FakeLaunchGPU(); launches = true)
+        @test all(k -> k.launches === nothing && k.recording.reason === :records_dropped, ks)
+        # a recording that stepped aside asks nothing more of the backend: here, the function handles throw
+        CAPTURE[] = with(good(); ran = false, reason = :cupti_unavailable, detail = "forced")
+        MISSING_INTERNALS[] = true
+        ks = @test_logs (:warn, r"not recorded \(cupti_unavailable\): forced") compiled_kernels(() -> (ran[] += 1), FakeLaunchGPU(); launches = true)
+        @test ran[] == 2 && length(ks) == 3 && all(k -> k.launches === nothing && k.recording.reason === :cupti_unavailable, ks)
+        MISSING_INTERNALS[] = false
+        @test_throws BackendUnsupported compiled_kernels(() -> (ran[] += 1), CPU(); launches = true)
+        @test ran[] == 2 && LAUNCHES_DEFAULT === false
+    end
+
     @testset "static instruction mix: classifiers, parsers, loop nest, FP64 floor" begin
         # AMD mnemonics (encoding suffixes dropped; RDNA dual-issue by its first op)
         amd_expect = ("v_fma_f64" => :fp64_fma, "v_fmac_f64_e32" => :fp64_fma, "v_div_fmas_f64" => :fp64_fma,
