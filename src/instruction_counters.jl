@@ -61,14 +61,32 @@ Base.show(io::IO, ic::InstructionCounters) = print(io, "InstructionCounters(", f
     length(ic), " instructions, ", ic.launches, ic.launches == 1 ? " launch, " : " launches, ",
     length(ic.counters) + length(ic.labels), " metrics)")
 
-"""    hw_counter_source_command(report; output, executable = "ncu") -> Cmd
+"""
+    hw_counter_source_command(report; output, executable = "ncu") -> Cmd
+    hw_counter_source_command(dir; name, output, executable = "ncu") -> Cmd
 
-Export the per-instruction metrics of a `.ncu-rep` (Nsight Compute's source page, SASS view) to
+Export the per-instruction metrics of an Nsight Compute report (its source page, SASS view) to
 CSV with the system tool, for [`hw_counter_instructions`](@ref). This returns a command;
 GPUDiagnostics does not run it. Output is overwritten by ncu.
+
+With `name`, the first argument is the directory of a collection made by
+[`hw_counter_command`](@ref) with that `name`, and the report is found there under either
+name Nsight Compute gives it (2026.1.0 wrote `<name>.ncu-rep`, 2026.3.1 writes a compressed
+`<name>.ncu-repz`).
 """
-function hw_counter_source_command(report::AbstractString; output::AbstractString, executable::AbstractString = "ncu")
+function hw_counter_source_command(path::AbstractString; name::Union{Nothing, AbstractString} = nothing, output::AbstractString,
+        executable::AbstractString = "ncu")
+    report = name === nothing ? path : _ncu_report(path, name)
     return `$executable --import $report --page source --print-source sass --csv --log-file $output`
+end
+
+# The report of a collection: `<name>.ncu-rep` or, from newer Nsight Compute versions, `<name>.ncu-repz`.
+function _ncu_report(dir::AbstractString, name::AbstractString)
+    for ext in (".ncu-rep", ".ncu-repz")
+        p = joinpath(dir, name * ext)
+        isfile(p) && return p
+    end
+    throw(ArgumentError("no Nsight Compute report $(name).ncu-rep or $(name).ncu-repz in $dir: did the collection run?"))
 end
 
 # `@P0   EXIT`, `LDG.E.CONSTANT R5, desc[UR4][R4.64+0x4]` → predicate, opcode, operands: the text

@@ -166,7 +166,7 @@ window or `launch_count`.
 [`hw_counter_window`](@ref) (or the workload's own `cuProfilerStart` / `cuProfilerStop`)
 are profiled, which selects a steady-state window without counting launches.
 
-NVIDIA writes `<name>_ncu.csv` and `<name>.ncu-rep`; AMD writes `<name>_counter_collection.csv`
+NVIDIA writes `<name>_ncu.csv` and `<name>.ncu-rep` (`<name>.ncu-repz` with Nsight Compute 2026.3.1); AMD writes `<name>_counter_collection.csv`
 and its companion files. Preset metric availability and pass counts depend on architecture.
 Profiling can replay/serialize work and change cache state; profiled times are not ordinary
 execution times. Filter and warm up a small workload explicitly.

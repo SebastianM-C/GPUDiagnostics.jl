@@ -164,7 +164,7 @@ end
 cmd = hw_counter_command(NsightCompute(), `julia --project run.jl`; set = :traffic,
     dir = "prof", name = "step", profile_from_start = false)
 run(cmd)
-run(hw_counter_source_command("prof/step.ncu-rep"; output = "prof/step_source.csv"))
+run(hw_counter_source_command("prof"; name = "step", output = "prof/step_source.csv"))
 
 # join the profile with the listing of the same kernel, recorded in this process
 ics = hw_counter_instructions("prof/step_source.csv")

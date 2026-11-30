@@ -30,7 +30,7 @@ include(joinpath(@__DIR__, "traffic_probe.jl"))
         ok || foreach(l -> println(stderr, "  | ", l), readlines(log)[max(1, end - 15):end])
         @test ok
         source = joinpath(dir, "traffic_source.csv")
-        @test success(hw_counter_source_command(joinpath(dir, "traffic.ncu-rep"); output = source, executable = st.executable))
+        @test success(hw_counter_source_command(dir; name = "traffic", output = source, executable = st.executable))   # .ncu-rep or .ncu-repz
         ics = hw_counter_instructions(source)
         @test length(ics) == length(launches) && all(ic -> ic.launches == 1, ics)
         totals = Dict(kernel_name_stem(h.kernel) => h for h in hw_counter_kernels(dir; name = "traffic"))

@@ -19,7 +19,7 @@ kernel inside `hw_counter_window` (five replay passes per launch):
 cmd = hw_counter_command(NsightCompute(), `julia --project=test/gpu test/gpu/traffic_probe.jl`;
     set = :traffic, dir, name = "traffic", profile_from_start = false)
 run(cmd)
-run(hw_counter_source_command(joinpath(dir, "traffic.ncu-rep"); output = joinpath(dir, "traffic_source.csv")))
+run(hw_counter_source_command(dir; name = "traffic", output = joinpath(dir, "traffic_source.csv")))
 ```
 
 `gather_sm90.sass`, `call_sm90.sass` and `spill_sm90.sass` are the package's own listings of the

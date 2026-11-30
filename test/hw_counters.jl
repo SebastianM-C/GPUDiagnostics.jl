@@ -610,6 +610,13 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         # the export command and the preset that collects these metrics
         @test hw_counter_source_command("a.ncu-rep"; output = "a.csv").exec ==
             ["ncu", "--import", "a.ncu-rep", "--page", "source", "--print-source", "sass", "--csv", "--log-file", "a.csv"]
+        mktempdir() do dir   # with `name`, the report is found in the collection's directory under either extension
+            @test_throws ArgumentError hw_counter_source_command(dir; name = "step", output = "o.csv")
+            touch(joinpath(dir, "step.ncu-repz"))
+            @test hw_counter_source_command(dir; name = "step", output = "o.csv", executable = "/opt/ncu").exec[1:3] == ["/opt/ncu", "--import", joinpath(dir, "step.ncu-repz")]
+            touch(joinpath(dir, "step.ncu-rep"))
+            @test hw_counter_source_command(dir; name = "step", output = "o.csv").exec[3] == joinpath(dir, "step.ncu-rep")
+        end
         tr = COUNTER_SETS[:nvidia][:traffic]
         @test "inst_executed" in tr.metrics && "memory_type" in tr.metrics && tr.passes == 5 && occursin("hw_counter_instructions", tr.notes)
         # ncu drops `sass__inst_executed_local_loads` without the hardware counter behind it: the preset asks for that one
