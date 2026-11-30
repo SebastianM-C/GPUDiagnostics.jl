@@ -17,6 +17,16 @@ sentinel, and every dict carries `gpudiagnostics_schema`. The IR counts are a se
 `memory_sites` returns a vector of named tuples, which is a Tables.jl row table. Its row type is fixed, so a
 table without rows still has its columns (`DataFrame(memory_sites(m; spaces = :shared))` is an empty frame
 with the right names).
+[`kernel_times`](@ref) returns a `KernelTimes`, also a Tables.jl row table with a fixed row type (its `rows`).
+Its `diagnostics_dict` writes, under the stem `times_` (so that it can share a prefix with a `LaunchTimer`'s
+dict), the block's figures `times_wall_s`, `times_busy_s`, `times_kernel_s`, `times_overlap_s`,
+`times_outside_s` and `times_launches` (the four time figures absent when the launches were not recorded),
+the recording's `times_status`, `times_reason` (absent when recorded) and `times_detail`, and one vector
+per scalar row field in row order: `times_kernel_entry`, `times_kernel_name`,
+`times_kernel_signature`, `times_kernel_device`, `times_kernel_matched`, `times_kernel_launches`,
+`times_kernel_total_s`, `times_kernel_median_s`, `times_kernel_min_s`, `times_kernel_max_s`,
+and `times_kernel_share`. The rows' block sizes are not written (a value per row would be a vector of
+vectors); they are in the table.
 
 Schema 2 (package 0.3) replaces the AMD-only counter keys with `raw_` and `derived_`
 summary keys. Other result layouts are unchanged. See [counter migration](hw_counters.md).

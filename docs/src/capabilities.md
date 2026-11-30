@@ -3,6 +3,7 @@
 ```julia
 capabilities(CUDABackend())        # [:devices, :device_props, :events, :telemetry, …]
 supports(backend, :native_mix)     # Bool; the CPU backend has :devices, :events, :peak_flops, :fp64, :kernel_inventory
+supports(backend, :launch_records) # compiled_kernels(f, backend; launches = true): CUDA only
 ```
 
 A value a backend cannot answer is `missing` (HIP has no const-size attribute, SASS lists no register count,

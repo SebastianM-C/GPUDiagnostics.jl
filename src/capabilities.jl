@@ -24,6 +24,7 @@ subsystem of the package:
 | `:peak_flops` | `measure_peak_flops` (the FMA-chain probe runs on this backend) |
 | `:fp64` | the device computes in `Float64`: `measure_peak_flops(b, Float64)`, `fp64_issue_floor` |
 | `:kernel_inventory` | `compiled_kernels` |
+| `:launch_records` | `compiled_kernels(f, backend; launches = true)`: the launches of the recorded kernels, from an in-process tracing interface (CUPTI on NVIDIA) |
 | `:resources` | `kernel_resources` (registers, spill/local and shared memory) |
 | `:occupancy` | the runtime occupancy calculator behind `kernel_resources` |
 | `:native_mix` | `kernel_instruction_mix` (a disassembly of the device code exists) |
@@ -32,7 +33,7 @@ subsystem of the package:
 | `:counter_window` | `hw_counter_window` (the workload marks the launches the collector profiles) |
 """
 const FEATURES = (:devices, :device_props, :events, :telemetry, :telemetry_counters, :peak_flops, :fp64,
-    :kernel_inventory, :resources, :occupancy, :native_mix, :ir_mix, :hw_counters, :counter_window)
+    :kernel_inventory, :launch_records, :resources, :occupancy, :native_mix, :ir_mix, :hw_counters, :counter_window)
 
 """
     supports(backend, feature::Symbol) -> Bool
