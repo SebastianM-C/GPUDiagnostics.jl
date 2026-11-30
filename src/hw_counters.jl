@@ -343,7 +343,7 @@ end
 
 """
     hw_counters(path; vendor = nothing, name = nothing, kernel = nothing, slots = nothing,
-                device_overrides = Dict(), provenance = Dict()) -> HWCounters
+                device_overrides = Dict(), provenance = Dict(), required_metrics = nothing) -> HWCounters
     hw_counters(vendor::Symbol, path; kwargs...)
 
 Parse raw CSV, without GPU packages or system tools. `path` is an AMD collection directory
@@ -403,7 +403,15 @@ function _counter_collection(path::AbstractString; vendor = nothing, name = noth
         name === nothing || prefix == name || continue
         push!(candidates, (toolvendor, file))
     end
-    length(candidates) == 1 || throw(ArgumentError("expected one counter collection, found $(length(candidates)); select vendor/name or pass a CSV file"))
+    if isempty(candidates)
+        isfile(path) && endswith(path, ".csv") && _counter_csv_vendor(path) === nothing && throw(ArgumentError(
+            "$path has no counter table: neither a rocprofv3 nor an Nsight Compute header. " *
+            "A collection that has not finished, or that failed, leaves only the tool's messages there"))
+        throw(ArgumentError("no counter collection at $path" * (vendor === nothing && name === nothing ? "" : " for the given vendor/name") *
+            ": expected a rocprofv3 or Nsight Compute raw CSV (`.csv`), or a directory that holds one"))
+    end
+    length(candidates) == 1 || throw(ArgumentError("expected one counter collection, found $(length(candidates)) " *
+        "($(join((basename(f) for (_, f) in candidates), ", "))); select one with vendor and/or name, or pass its CSV file"))
     v, file = only(candidates)
     return (file, (v === :amd ? _parse_rocprof(file; device_overrides) : _parse_ncu(file; device_overrides))...)
 end

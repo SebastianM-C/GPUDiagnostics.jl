@@ -539,6 +539,17 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test length(hw_counter_by_kernel(f; top_stalls = 1)[1].top_stalls) == 1
         @test [r.group for r in hw_counter_by_kernel(f; group = k -> "all")] == ["all"]
         @test hw_counter_by_kernel(f; limiter = (; bound = 0.8))[2].limiter === :mixed
+        # a log with only the tool's messages (a collection that has not finished, or failed) says so
+        mktempdir() do d
+            unfinished = joinpath(d, "step_ncu.csv")
+            write(unfinished, "==WARNING== Note: Running with unmodified GPU clocks.\n==PROF== Connected to process 12345 (/usr/bin/julia)\n")
+            @test_throws "has no counter table" hw_counter_by_kernel(unfinished)
+            @test_throws "has no counter table" hw_counters(unfinished)
+            @test_throws "no counter collection at" hw_counters(d)                       # a directory without one
+            @test_throws "for the given vendor/name" hw_counters(f; vendor = :amd)      # a file of the other vendor
+            cp(f, joinpath(d, "a_ncu.csv")); cp(f, joinpath(d, "b_ncu.csv"))
+            @test_throws r"found 2 \(a_ncu\.csv, b_ncu\.csv\)" hw_counters(d; vendor = :nvidia)
+        end
         @test GPUDiagnostics.Tables.istable(t)
         # AMD: shares from real durations, no limiter rules
         a = hw_counter_by_kernel(joinpath(@__DIR__, "fixtures", "rocprof", "sq2_counter_collection.csv"))

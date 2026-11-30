@@ -768,7 +768,7 @@ function _llvm_loops_agree(blocks::Vector{MixBlock}, loops)
 end
 
 """
-    kernel_instruction_mix(backend, ck::CompiledKernel; target = nothing, dump = nothing) -> KernelInstructionMix
+    kernel_instruction_mix(backend, ck::CompiledKernel; target = nothing, dump = nothing, ir = true) -> KernelInstructionMix
 
 Static instruction mix of a compiled kernel (see [`compiled_kernels`](@ref)): the vendor
 disassembly of the kernel — the AMD ISA text of `code_native`, the SASS of CUDA.jl's bundled
@@ -776,7 +776,9 @@ disassembly of the kernel — the AMD ISA text of `code_native`, the SASS of CUD
 the control-flow graph and the hot loop's counts. All fields of [`instruction_mix`](@ref),
 plus `name`, `signature`, `target` (the ISA the counted code was compiled for: `gfx1100`,
 `sm_120a`, …), `native` (whether that is the current device's ISA, i.e. whether the counted
-code is the code that ran), and `registers` (the VGPR count read from the AMD listing's
+code is the code that ran; the names are compared, so on an H100, whose own target is `sm_90a`,
+`target = "sm_90"` is a cross-compile with `native = false` even where it gives the same
+instructions), and `registers` (the VGPR count read from the AMD listing's
 metadata, to cross-check the runtime's attribute; `missing` for SASS, where `nvdisasm` prints
 none — `kernel_resources` has the ptxas figure).
 
