@@ -108,6 +108,16 @@ const _NCU_TRAFFIC_TOTALS = ["smsp__inst_executed.sum", "sass__inst_executed_reg
     "smsp__sass_inst_executed_op_local_ld.sum", "smsp__sass_inst_executed_op_local_st.sum",
     "smsp__sass_inst_executed_op_global_ld.sum", "smsp__sass_inst_executed_op_global_st.sum"]
 
+# What the caches did with a kernel's memory traffic (`cache_traffic`): the L1 hits of the loads per address space,
+# the 32 B sectors the L2 received from L1 per operation, and the bytes DRAM read and wrote. The L1 counters of the
+# other operations, every L2 hit or miss counter, the L2 counters of all sources and the ratios are left out: what
+# each of them counts was checked against kernels with known answers and is not what its name suggests (the
+# memory-traffic page of the docs says how).
+const _NCU_CACHES = ["l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_hit.sum", "l1tex__t_sectors_pipe_lsu_mem_local_op_ld_lookup_hit.sum",
+    "lts__t_sectors_srcunit_tex_op_read.sum", "lts__t_sectors_srcunit_tex_op_write.sum",
+    "lts__t_sectors_srcunit_tex_op_atom.sum", "lts__t_sectors_srcunit_tex_op_red.sum",
+    "dram__bytes_read.sum", "dram__bytes_write.sum"]
+
 const _NCU_COUNTERS = Dict(
     :issue => ["gpu__time_duration.sum", "smsp__inst_executed.sum", "smsp__thread_inst_executed.sum"],
     :occupancy => ["gpu__time_duration.sum", "sm__warps_active.avg.pct_of_peak_sustained_active"],
@@ -119,14 +129,19 @@ const _NCU_COUNTERS = Dict(
     :stalls => ["gpu__time_duration.sum"; _NCU_STALLS],
     :limiter => ["gpu__time_duration.sum"; _NCU_SOL; _NCU_STALLS],
     :traffic => ["gpu__time_duration.sum"; _NCU_TRAFFIC_TOTALS; _NCU_INSTRUCTION],
+    :caches => ["gpu__time_duration.sum"; _NCU_CACHES],
 )
 # Replay passes of each preset where they were counted on sm_120: bounded FMA probe with ncu
 # 2025.4.1, for :stalls the GPU suite's window probe with ncu 2026.3.1. :limiter is the same on sm_80: on sm_120 it
 # was only counted (15) before it collected the SM clock.
 const _NCU_PASSES = Dict(:issue => 1, :occupancy => 1, :memory => 1, :fp64 => 3, :l2 => 3, :stalls => 7, :limiter => 11,
-    :traffic => 5)   # on sm_90 with ncu 2026.1.0 and on sm_80 with 2026.3.1
+    :traffic => 5,   # on sm_90 with ncu 2026.1.0 and on sm_80 with 2026.3.1
+    :caches => 1)    # alone, on sm_90 with ncu 2026.1.0: see _NCU_VALIDATED for the others and for (:traffic, :caches)
 
 const _NCU_VALIDATED = Dict(
+    :caches => ["sm_90 / ncu 2026.1.0 / H100 NVL, kernels with known answers, 1 pass alone, 5 with :traffic",
+        "sm_80 / ncu 2026.3.1 / A100 PCIe, the same kernels, 3 passes alone, 6 with :traffic",
+        "sm_90 / ncu 2026.3.1 / H100 PCIe, the same kernels, 1 pass alone, 5 with :traffic"],
     :traffic => ["sm_90 / ncu 2026.1.0 / calibration kernels with known counts (test/gpu/traffic_probe.jl), 5 passes",
         "sm_80 / ncu 2026.3.1 / the same kernels, 5 passes"],
     :stalls => ["sm_120 / ncu 2026.3.1 / window probe, 7 passes", "sm_80 / ncu 2026.3.1 / window probe, 6 passes"],
@@ -196,6 +211,22 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "100,000 executed instructions between passes). The spill counter counts a tagged instruction at every " *
         "execution, whatever its predicate. The duration is the profiler's measurement under its own " *
         "conditions, not a benchmark.",
+    :caches => "What the caches did with the memory traffic, per kernel, read with cache_traffic: the sectors of " *
+        "global and of local loads that hit in L1 (l1tex__t_sectors_pipe_lsu_mem_{global,local}_op_ld_lookup_hit), the " *
+        "32 B sectors the L2 received from L1 for reads, writes, atomics and reductions " *
+        "(lts__t_sectors_srcunit_tex_op_{read,write,atom,red}) and the bytes DRAM read and wrote (dram__bytes_read / " *
+        "_write, whose sum is the :memory preset's dram__bytes). Collect it together with :traffic, " *
+        "set = (:traffic, :caches): the per-instruction page gives the sectors each class requested, and cache_traffic " *
+        "holds the two pages against each other. Left out because they do not count what their names suggest, as " *
+        "kernels with known answers showed: L2 hits and misses (a miss counts the sectors the miss fetched, at the " *
+        "context's L2 fetch granularity, and write lookups count as hits), the L2 counters of all sources (a sector " *
+        "crossing between the two L2 partitions is counted twice) and L1 store and atomic hits (L1 passes every store " *
+        "sector on to L2). DRAM bytes are what moved during the launch: reads can exceed the sectors L2 was asked for " *
+        "(the fetch granularity), and writes are not the launch's own stores. Under kernel replay with " *
+        "cache_control = :none the passes start from different cache states; collect with :all (the kernel alone, " *
+        "from empty caches) or with replay_mode = :application and :none (the kernel inside its step). One replay pass " *
+        "alone and five with :traffic (as many as :traffic alone) on sm_90 with ncu 2026.1.0 and 2026.3.1, three and six " *
+        "on sm_80 with 2026.3.1.",
     :limiter => "What limits the kernel: speed of light (sm__throughput, gpu__compute_memory_throughput and " *
         "gpu__dram_throughput as fractions of their sustained peak over the elapsed cycles → " *
         "nvidia_sm_throughput, nvidia_memory_throughput, nvidia_dram_throughput), achieved and theoretical " *
@@ -213,9 +244,10 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
 Intent-based presets: `COUNTER_SETS[:amd][:issue]` / `COUNTER_SETS[:nvidia][:issue]`,
 plus `:occupancy`, `:memory`, `:fp64`, and `:l2` for both vendors, and on NVIDIA `:stalls`
 (warp stall reasons, see [`NVIDIA_STALL_REASONS`](@ref)), `:limiter` (speed of light,
-occupancy and stalls: the inputs of [`hw_counter_limiter`](@ref)) and `:traffic` (memory
+occupancy and stalls: the inputs of [`hw_counter_limiter`](@ref)), `:traffic` (memory
 traffic per instruction, read with [`hw_counter_instructions`](@ref) and joined onto a listing
-by [`memory_traffic`](@ref)). AMD has no per-reason stall
+by [`memory_traffic`](@ref)) and `:caches` (what L1, L2 and DRAM did with that traffic, per
+kernel, collected together with `:traffic` as `set = (:traffic, :caches)`). AMD has no per-reason stall
 counters; its `:occupancy` preset splits wave time into issuing, waiting on the arbiter and
 waiting on data. Each value is a [`CounterSet`](@ref) whose
 `notes` say what the preset answers, how its raw values must be read (which counters are

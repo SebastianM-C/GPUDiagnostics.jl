@@ -141,8 +141,15 @@ environment are preserved; an `env` prefix sets [`PROFILER_ENV`](@ref) for the c
 workload (child processes inherit the marker whether or not ncu injects them; on Windows there is
 no `env` and no marker). A `cmd` built with `addenv` or `setenv` carries its whole environment, and
 so does the returned `Cmd`: printing it, as a failed `run` does, prints those variables. `set` names a preset of
-[`COUNTER_SETS`](@ref) (`:issue` when neither `set`, `metrics` nor ncu sections are given);
-`metrics` overrides the preset. `executable` overrides the tool location. A finite timeout
+[`COUNTER_SETS`](@ref) (`:issue` when neither `set`, `metrics` nor ncu sections are given), or
+several as a tuple or vector, `set = (:traffic, :caches)`, collected in one run as the union of
+their metrics; a name the vendor has no preset for is an `ArgumentError`. One run of several presets
+describes the same launches, and costs fewer replay passes than separate runs where the tool can
+group their counters: `(:traffic, :caches)` took five passes per launch on sm_90 with Nsight Compute
+2026.1.0 and 2026.3.1, as many as `:traffic` alone, and six on sm_80 with 2026.3.1. On AMD the hardware block limits of
+each preset add up, and a union beyond them aborts rocprofv3 (see the `:l2` notes). Record the
+combination in the readers' `provenance` as `counter_set = (:traffic, :caches)`, kept as
+`"traffic+caches"`. `metrics` overrides the presets. `executable` overrides the tool location. A finite timeout
 uses the external `timeout` utility; `nothing` disables it. The backend extension selects
 the collector. For an external workload, explicitly pass `RocprofV3()` or `NsightCompute()`
 without loading AMDGPU or CUDA. Vendor symbols are used only for offline parsing and preset
@@ -175,7 +182,7 @@ function hw_counter_command(b::Backend, cmd::Cmd; kwargs...)
     _require(b, :hw_counters, :hw_counter_command)
     return hw_counter_command(backend_counter_collector(b), cmd; kwargs...)
 end
-function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{Nothing, Symbol} = nothing,
+function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{Nothing, Symbol, Tuple, AbstractVector} = nothing,
         dir::AbstractString, name::AbstractString, metrics = nothing, executable = nothing,
         timeout_s::Union{Nothing, Real} = 600, kill_after_s::Real = 20,
         kernel = nothing, kwargs...)
@@ -194,9 +201,7 @@ function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{
         if set === nothing && sections
             metrics = String[]
         else
-            set = something(set, :issue)
-            haskey(COUNTER_SETS[vendor], set) || throw(ArgumentError("unknown $vendor counter set :$set (available: $(join(sort!(collect(keys(COUNTER_SETS[vendor]))), ", ")))"))
-            metrics = COUNTER_SETS[vendor][set].metrics
+            metrics = _preset_metrics(vendor, something(set, :issue))
         end
     end
     metrics isa AbstractVector || throw(ArgumentError("metrics must be a vector of native names"))
@@ -209,6 +214,19 @@ function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{
     timeout_s === nothing || (args = ["timeout", "-k", string(kill_after_s), string(timeout_s), args...])
     return Cmd(Cmd(_marked(args, collector)); env = cmd.env, dir = cmd.dir)
 end
+# The metrics of one preset, or the union of several (`(:traffic, :caches)`) in the order given.
+function _preset_metrics(vendor, set)
+    presets = set isa Symbol ? (set,) : Tuple(set)
+    isempty(presets) && throw(ArgumentError("set must name at least one preset"))
+    out = String[]
+    for s in presets
+        s isa Symbol || throw(ArgumentError("set is a preset name or a tuple or vector of them, got $(repr(s))"))
+        haskey(COUNTER_SETS[vendor], s) || throw(ArgumentError("unknown $vendor counter set :$s (available: $(join(sort!(collect(keys(COUNTER_SETS[vendor]))), ", ")))"))
+        append!(out, COUNTER_SETS[vendor][s].metrics)
+    end
+    return unique!(out)
+end
+
 # The marker lets the workload (and `peak_flops_probe`) know it runs under a counter collector. Set through
 # `env`, not `addenv`: that would copy all of ENV into the Cmd, which prints it (secrets included) on failure.
 function _marked(args, collector; windows::Bool = Sys.iswindows())
@@ -361,6 +379,7 @@ and three of them are labels without a value (`memory_type`, `memory_access_type
 `memory_access_size_type`).
 `provenance` can record `tool_version`, `clock_control`, `cache_control`, `replay_mode`,
 and `counter_set`; only allowlisted measurement fields are retained, never commands or paths.
+A `counter_set` of several presets, `(:traffic, :caches)`, is kept as `"traffic+caches"`.
 """
 function hw_counters(path::AbstractString; vendor = nothing, name = nothing, kernel = nothing, slots = nothing,
         device_overrides = Dict(), provenance = Dict(), required_metrics = nothing)
@@ -453,6 +472,9 @@ function _counter_provenance(input)
     for (k, v) in pairs(input)
         String(k) in _COUNTER_PROVENANCE || continue
         ismissing(v) && continue
+        # several presets collected in one run, as `hw_counter_command(...; set = (:traffic, :caches))` takes them
+        String(k) == "counter_set" && v isa Union{Tuple, AbstractVector} && !isempty(v) && all(x -> x isa Union{Symbol, AbstractString}, v) &&
+            (v = join(String.(v), "+"))
         v isa Union{AbstractString, Symbol, Real} || throw(ArgumentError("provenance values must be scalars"))
         out[String(k)] = v isa Symbol ? String(v) : v
     end

@@ -243,6 +243,7 @@ tool is not found; `GPUDIAGNOSTICS_COUNTER_TOOL` points at one outside `PATH` an
 | `:stalls` | — (no per-reason counters; `:occupancy` splits waiting on data from waiting on the arbiter) | cycles per issued instruction spent in each warp stall reason → `nvidia_stall_<reason>` |
 | `:limiter` | — | speed of light (SM, memory, DRAM throughput as fractions of peak), achieved and theoretical occupancy, and the stalls → `hw_counter_limiter` |
 | `:traffic` | — | per instruction: executed count, run-time address space, sectors addressed against ideal, local sectors, samples; and the kernel-level spill, local and global counters their sums are held against → `hw_counter_instructions`, [`memory_traffic`](@ref) |
+| `:caches` | — | per kernel: L1 hits of global and of local loads, the sectors L2 received from L1 per operation (read, write, atomic, reduction), DRAM bytes read and written → `cache_traffic`, next to `:traffic` |
 
 Each `CounterSet.notes` carries the long form: what the counters are (per-wave, per-thread,
 event counts, quad-cycles), the derived keys, the validation and the trap specific to that
@@ -250,8 +251,26 @@ preset. Print `COUNTER_SETS[:amd][:memory].notes` before interpreting a collecti
 
 `COUNTER_SETS[vendor][intent]` is a `CounterSet` with native metrics, validation context,
 known pass count (or `missing`), and notes. Intents are `:issue`, `:occupancy`, `:memory`,
-`:fp64`, and `:l2` on both vendors, plus `:stalls`, `:limiter` and `:traffic` on NVIDIA. Use
+`:fp64`, and `:l2` on both vendors, plus `:stalls`, `:limiter`, `:traffic` and `:caches` on NVIDIA. Use
 `metrics = ["native_metric", ...]` for a custom collection.
+
+Several presets go into one collection as a tuple or vector, `set = (:traffic, :caches)`: the
+collector gets the union of their metrics, each once, and every launch of the run carries all of
+them, so the two views describe the same launches. A name the vendor has no preset for is an
+`ArgumentError`, as it is alone. Pass the combination to the readers as
+`provenance = Dict("counter_set" => (:traffic, :caches), …)`; it is kept as `"traffic+caches"`.
+The tool groups the union into passes itself, so a combination can cost fewer passes than its
+parts run one after the other. Measured per launch on kernels with known answers (the runs'
+output is not in the repository):
+
+| card | arch | Nsight Compute | `:traffic` | `:caches` | `(:traffic, :caches)` |
+|---|---|---|---|---|---|
+| H100 NVL | sm_90 | 2026.1.0 | 5 | 1 | 5 |
+| H100 PCIe | sm_90 | 2026.3.1 | 5 | 1 | 5 |
+| A100 PCIe | sm_80 | 2026.3.1 | 5 | 3 | 6 |
+
+On AMD the counters of each hardware block add up across presets, and a union beyond a block's
+capacity aborts rocprofv3 (item 5 below); no AMD combination has been run.
 AMD presets fit one pass on gfx942 with rocprofv3 1.1.0 / ROCm 7.2.4; parser and derived
 quantity tests use saved MI300X captures. Passing a GPU execution test does not validate
 hardware-counter collection. Capacity and metric support on other architectures require

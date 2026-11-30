@@ -351,6 +351,31 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test "--metrics" ∉ exec(; sections = ["WarpStateStats"]) && "--metrics" ∉ exec(; sections = ("WarpStateStats",))
         @test after(exec(; section_set = "full", set = :stalls), "--metrics") == join(COUNTER_SETS[:nvidia][:stalls].metrics, ',')
         @test after(exec(; section_set = :detailed, metrics = ["dram__bytes.sum"]), "--metrics") == "dram__bytes.sum"
+        # several presets in one run: the union of their metrics, in the order given, each metric once
+        both = unique([COUNTER_SETS[:nvidia][:traffic].metrics; COUNTER_SETS[:nvidia][:caches].metrics])
+        @test length(both) < length(COUNTER_SETS[:nvidia][:traffic].metrics) + length(COUNTER_SETS[:nvidia][:caches].metrics)   # the duration is in both
+        @test after(exec(; set = (:traffic, :caches)), "--metrics") == join(both, ',') == after(exec(; set = [:traffic, :caches]), "--metrics")
+        @test after(exec(; set = :caches), "--metrics") == join(COUNTER_SETS[:nvidia][:caches].metrics, ',')     # one symbol as before
+        @test after(exec(; set = (:caches,)), "--metrics") == after(exec(; set = :caches), "--metrics")
+        for bad in ((:traffic, :nope), (:traffic, "caches"), (), Symbol[])
+            @test_throws ArgumentError exec(; set = bad)
+        end
+        @test_throws "unknown nvidia counter set :nope" exec(; set = [:caches, :nope])
+        amd = hw_counter_command(RocprofV3(), `true`; dir = "o", name = "p", set = (:issue, :l2), timeout_s = nothing).exec
+        pmc = amd[(findfirst(==("--pmc"), amd) + 1):(findfirst(==("--output-format"), amd) - 1)]
+        @test pmc == unique([COUNTER_SETS[:amd][:issue].metrics; COUNTER_SETS[:amd][:l2].metrics])                # on both vendors' collectors
+        @test_throws "unknown amd counter set :caches" hw_counter_command(RocprofV3(), `true`; dir = "o", name = "p", set = (:issue, :caches))
+        # the readers keep a combination as one provenance string
+        @test GPUDiagnostics._counter_provenance(Dict("counter_set" => (:traffic, :caches)))["counter_set"] == "traffic+caches"
+        @test GPUDiagnostics._counter_provenance(Dict("counter_set" => :traffic))["counter_set"] == "traffic"
+        @test_throws ArgumentError GPUDiagnostics._counter_provenance(Dict("cache_control" => (:all, :none)))   # only counter_set takes several
+        # the :caches preset: L1 load hits per space, L2 sectors from L1 per operation, DRAM bytes per direction
+        ca = COUNTER_SETS[:nvidia][:caches]
+        @test ca.metrics == ["gpu__time_duration.sum"; GPUDiagnostics._NCU_CACHES] && length(GPUDiagnostics._NCU_CACHES) == 8
+        @test all(m -> startswith(m, "l1tex__t_sectors_pipe_lsu_mem_") && endswith(m, "_op_ld_lookup_hit.sum") ||
+            startswith(m, "lts__t_sectors_srcunit_tex_op_") || startswith(m, "dram__bytes_"), GPUDiagnostics._NCU_CACHES)
+        @test !any(m -> occursin("lookup_miss", m) || occursin("hit_rate", m) || occursin("ltcfabric", m), ca.metrics)   # left out: see the notes
+        @test ca.passes == 1 && occursin("6 with :traffic", ca.validated_on[2]) && occursin("cache_traffic", ca.notes) && !haskey(COUNTER_SETS[:amd], :caches)
         @test "--profile-from-start" ∉ exec()
         @test after(exec(; profile_from_start = false), "--profile-from-start") == "off"
         for bad in ((; section_set = "a b"), (; sections = [""]), (; sections = "WarpStateStats"), (; sections = ["a,b"]))
