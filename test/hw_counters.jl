@@ -1,12 +1,27 @@
 using Test, GPUDiagnostics
 import Statistics
 
-# The same listing summary with its first memory access at another offset: not the profiled code.
-function merge_accesses(m)
-    a = first(m.accesses)
-    moved = MemoryAccess(a.opcode, a.space, a.op, a.bytes, a.spill, a.block, a.hot_loop, a.stack, a.offset + 16, a.function_name)
-    return (; vendor = m.vendor, total = m.total, accesses = [moved; m.accesses[2:end]])
+# A listing summary with line `i` of its code rewritten by `f`: not the profiled code any more.
+function edit_code(f, m, i)
+    lines = split(m.code, '\n')
+    lines[i] = f(lines[i])
+    return (; vendor = m.vendor, total = m.total, accesses = m.accesses, code = join(lines, '\n'))
 end
+
+# A source page (the export `hw_counter_instructions` reads) of one kernel per `(name, rows)`, a row
+# being `(address, text, cells...)` under the columns `cols`.
+function source_page(path, blocks; cols = ("inst_executed", "memory_type", "thread_inst_executed_true"))
+    open(path, "w") do io
+        for (name, rows) in blocks
+            println(io, "\"Kernel Name\",\"", name, "\",")
+            println(io, join(("\"$c\"" for c in ("Address", "Source", cols...)), ","))
+            foreach(r -> println(io, join(("\"$c\"" for c in r), ",")), rows)
+        end
+    end
+    return path
+end
+# The listing nvdisasm would print for `(offset, text)` instructions, as `instruction_mix` reads it.
+sass_listing(rows) = ".text.k:\n" * join(("        /*$(string(o; base = 16, pad = 4))*/                   $t ;" for (o, t) in rows), "\n") * "\n"
 
 struct CounterTestBackend{C <: HWCounterCollector} <: GPUDiagnostics.KA.Backend end
 GPUDiagnostics.supports(::CounterTestBackend, ::Val{:hw_counters}) = true
@@ -624,14 +639,19 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test !haskey(COUNTER_SETS[:amd], :traffic)
 
         # The package's own listings of the same kernels, recorded in another process: the same number of
-        # instructions, and the same opcode at the offset of every memory access.
+        # instructions, and the same instruction at every offset once the two tools' annotations and branch
+        # targets are set aside (operands included, which the join asks of the memory instructions only).
         mixes = map(n -> instruction_mix(read(fx("$(n)_sm90.sass"), String), :nvidia), ("gather", "call", "spill"))
         index(ic) = Dict(o => i for (i, o) in enumerate(ic.offsets))
         for (ic, m) in zip(ics, mixes)
             at = index(ic)
             @test m.total == length(ic)
             @test all(a -> haskey(at, a.offset) && GPUDiagnostics._sass_text_opcode(ic.instructions[at[a.offset]]) == a.opcode, m.accesses)
+            @test split(m.code, '\n') == GPUDiagnostics._profile_code(ic.offsets, ic.instructions)
         end
+        @test GPUDiagnostics._sass_operand_key("[R1+0x5c], R2.reuse    (*\"SpillRefill\"*) ") == "[R1+0x5c]R2" ==
+            GPUDiagnostics._sass_operand_key("[R1+0x5c], R2")
+        @test GPUDiagnostics._sass_operand_key("B0, `(.L_x_3)") == GPUDiagnostics._sass_operand_key("B0, 0x100057f2410") == "B0"
         # tagged spills: the executed count on the listing's tagged instructions is the collection's spill counter
         at = index(sp)
         @test Int(sum(sp["inst_executed"][at[a.offset]] for a in mixes[3].accesses if a.spill)) == 1_531_904 == total("traffic_spill", "sass__inst_executed_register_spilling")
@@ -660,7 +680,15 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test_throws "the listing has 40 instructions, the profile 240" memory_traffic(mg, ics[3])
         @test_throws "no kernel of the collection has this code" memory_traffic(mg, ics[2:3])
         @test_throws "2 kernels of the collection have this code" memory_traffic(mg, [ics[1], ics[1]])
-        @test occursin("differ", something(GPUDiagnostics._traffic_mismatch(merge_accesses(mg), ics[1]), ""))
+        # the check is over every instruction: predicate and opcode anywhere, operands on a memory instruction
+        why(m) = something(GPUDiagnostics._traffic_mismatch(m, ics[1]), "")
+        mem = findfirst(l -> occursin("\tLDG", l), split(mg.code, '\n'))
+        @test split(mg.code, '\n')[1] == "0\t\tLDC\tR1c[0x0][0x28]" && count(==('\n'), mg.code) == 39
+        @test occursin("where the profile has `LDC R1c[0x0][0x28]` at 0x0", why(edit_code(l -> replace(l, "LDC" => "ULDC"), mg, 1)))    # opcode
+        @test occursin("`@P0 LDC", why(edit_code(l -> replace(l, "\t\tLDC" => "\t@P0\tLDC"), mg, 1)))                                # predicate
+        @test occursin("LDG", why(edit_code(l -> replace(l, r"R\d+" => "R63"; count = 1), mg, mem)))                               # a memory operand
+        @test why(edit_code(l -> replace(l, r"R\d+" => "R63"; count = 1), mg, 1)) == ""                                           # other operands are not compared
+        @test occursin("at 0x10", why(edit_code(l -> replace(l, r"^0\t" => "10\t"), mg, 1)))                                       # offset
 
         # the join against the kernel-level counters of the same collection (raw page): every class closes
         raw = Dict(kernel_name_stem(h.kernel) => h for h in hw_counter_kernels(fx("probe_raw_sm90.csv")))
@@ -671,7 +699,12 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             @test t.memory.spill_load + t.memory.spill_store == total("sass__inst_executed_register_spilling")
             @test (t.memory.local_load, t.memory.local_store) == (total("smsp__sass_inst_executed_op_local_ld.sum"), total("smsp__sass_inst_executed_op_local_st.sum"))
             @test (t.memory.global_load, t.memory.global_store) == (total("smsp__sass_inst_executed_op_global_ld.sum"), total("smsp__sass_inst_executed_op_global_st.sum"))
-            @test t.samples == total("smsp__pcsamp_sample_count")
+            @test t.samples == total("smsp__pcsamp_sample_count") && t.unclassified == 0
+            # sectors: the per-instruction values the join kept add up to the kernel's
+            @test sum(a -> coalesce(a.sectors, 0), t.accesses) == total("memory_l2_theoretical_sectors_global")
+            @test sum(a -> coalesce(a.sectors_ideal, 0), t.accesses) == total("memory_l2_theoretical_sectors_global_ideal")
+            "memory_l2_theoretical_sectors_local" in h.counters &&
+                @test sum(a -> coalesce(a.local_sectors, 0), t.accesses) == total("memory_l2_theoretical_sectors_local")
         end
 
         # gather: global only; the x load asks for 8 times the sectors of a coalesced one
@@ -682,7 +715,9 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test row.site == "/example/traffic_probe.jl:24" && row.executed == 98_304 && (row.loads, row.stores) == (65_536, 32_768)
         @test (row.sectors, row.sectors_ideal) == (2 * 131_072 + 1_048_477, 3 * 131_072) && row.share ≈ 98_304 / 819_200
         @test row.bytes == 3 * 1_048_576 * 4 && row.instructions == 3 && ismissing(row.local_sectors)
-        @test isempty(memory_sites(tg))                                         # nothing local
+        @test row.excess == 1_048_477 - 131_072
+        @test memory_sites(tg) == NamedTuple[] && isequal(memory_sites(tg; spaces = :global), memory_sites(tg; spaces = (:global,)))   # nothing local
+        @test row.stack == tg.accesses[1].access.stack && row.stack !== tg.accesses[1].access.stack                              # a copy
 
         # spill: every local access is a tagged spill, and their executed count is the spill counter
         @test ts.memory.spill_load + ts.memory.spill_store == 1_531_904 == ts.memory.local_load + ts.memory.local_store
@@ -720,7 +755,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test lines(all_rows(; by = r -> -coalesce(r.local_sectors, 0)))[1] == "traffic_probe.jl:46"                 # the only site without local sectors
         @test issorted([coalesce(r.bytes, 0) for r in all_rows(; by = :bytes)]; rev = true)
         @test issorted([coalesce(r.samples, 0) for r in all_rows(; by = :samples)]; rev = true)
-        @test first(memory_sites(tg; spaces = (:global,), by = :excess)).sectors - 3 * 131_072 == 1_048_477 - 131_072
+        @test lines(all_rows(; by = r -> r.site)) == sort!(lines(all_rows()); rev = true)                            # any sortable value
         @test_throws ArgumentError all_rows(; by = :time)
         @test TRAFFIC_ORDERS == (:sectors, :excess, :executed, :bytes, :samples)
         # without sector metrics every named order falls back to the executed count
@@ -729,5 +764,83 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         tb = memory_traffic(mc, bare)
         @test [r.executed for r in memory_sites(tb; spaces = (:local, :global), functions = !is_exception_helper)] == [36_864, 2_048, 2_048]
         @test all(r -> ismissing(r.sectors) && ismissing(r.bytes) && ismissing(r.samples), memory_sites(tb; spaces = (:local, :global)))
+        @test ismissing(tb.samples) && all(o -> [r.executed for r in memory_sites(tb; spaces = (:local, :global), functions = !is_exception_helper, by = o)] ==
+            [36_864, 2_048, 2_048], TRAFFIC_ORDERS)
+    end
+
+    @testset "measured memory traffic: what a profile can and cannot say" begin
+        code = [(0x00, "LDG.E R4, [R6]"), (0x10, "@P0   STL [R1+0x8], R4"), (0x20, "LD.E R5, [R8]"), (0x30, "ATOMG.E.ADD.64 R6, [R2], R4"),
+            (0x40, "LDG.E.64 R8, [R10]"), (0x50, "EXIT")]
+        mix = instruction_mix(sass_listing(code), :nvidia)
+        cols = ("inst_executed", "memory_access_size_type", "memory_access_type", "memory_l2_theoretical_sectors_global",
+            "memory_l2_theoretical_sectors_global_ideal", "memory_l2_theoretical_sectors_local", "memory_type", "smsp__pcsamp_sample_count",
+            "thread_inst_executed_true")
+        addr(o) = "0x" * string(0x7000_0000_0000 + o; base = 16)
+        row(o, text, cells...) = (addr(o), text, cells...)
+        # a launch: the store's predicate was false in every thread; the generic load went to local memory;
+        # the second global load has no ideal sector count
+        launch(space, gs, ls) = [row(0x00, code[1][2], 20, 32, "Load", 100, 80, 0, "Global", 3, 640),
+            row(0x10, code[2][2], 20, "", "", 0, 0, 0, "", 1, 0),
+            row(0x20, code[3][2], 10, 32, "Load", gs, gs, ls, space, 0, 320),
+            row(0x30, code[4][2], 5, 64, "Atomic", 40, 40, 0, "Global", 0, 160),
+            row(0x40, code[5][2], 20, 64, "Load", 300, "n/a", 0, "Global", 0, 640),
+            row(0x50, code[6][2], 20, "-", "-", 0, 0, 0, "-", 7, 640)]
+        mktempdir() do dir
+            page(name, blocks; kw...) = source_page(joinpath(dir, name), blocks; kw...)
+            t = memory_traffic(mix, hw_counter_instructions(page("one.csv", ["k(int)" => launch("Local", 0, 40)]; cols)))
+            # a predicated instruction that no thread executed accessed nothing: the hardware counters leave it out too
+            st = t.accesses[2]
+            @test (st.executed, st.thread_executed, st.bytes) == (20, 0, 0) && t.memory.local_store == 0
+            @test (t.memory.global_load, t.memory.local_load, t.memory.local_generic_load, t.memory.global_atomic) == (40, 10, 10, 5)
+            @test t.executed == 95 && t.samples == 11 && t.unclassified == 0
+            # bytes: predicated-on threads × the profiler's width, atomics included
+            @test [a.bytes for a in t.accesses] == [640 * 4, 0, 320 * 4, 160 * 8, 640 * 8]
+            rows = memory_sites(t; spaces = (:local, :global))
+            r = only(rows)                                    # no line information: one site
+            @test (r.executed, r.loads, r.stores, r.atomics, r.spills) == (55, 50, 0, 5, 0) && r.bytes == sum(a -> a.bytes, t.accesses)
+            # the excess is summed over the instructions that have both counts, not as a difference of two sums
+            @test (r.sectors, r.sectors_ideal, r.excess) == (440, 120, 20)
+
+            # two launches in which the generic load went to different address spaces are not one row
+            mixed = hw_counter_instructions(page("mixed.csv", ["k(int)" => launch("Local", 0, 40), "k(int)" => launch("Global", 80, 0)]; cols))
+            @test length(mixed) == 2 && all(ic -> ic.launches == 1, mixed)
+            @test_throws "went to different address spaces" memory_traffic(mix, mixed)
+            @test memory_traffic(mix, mixed[2]).memory.global_load == 50 && memory_traffic(mix, mixed[2]).accesses[3].sectors == 80
+            same = hw_counter_instructions(page("same.csv", ["k(int)" => launch("Local", 0, 40), "k(int)" => launch("Local", 0, 24)]; cols))
+            @test only(same).launches == 2 && memory_traffic(mix, same).accesses[3].local_sectors == 64
+            # the same name and opcodes with another operand is other code
+            other = [r[2] == code[1][2] ? (r[1], "LDG.E R4, [R7]", r[3:end]...) : r for r in launch("Local", 0, 40)]
+            @test length(hw_counter_instructions(page("other.csv", ["k(int)" => launch("Local", 0, 40), "k(int)" => other]; cols))) == 2
+
+            # without memory_type a generic access is where its sectors are
+            nolabel = Tuple(c for c in cols if c != "memory_type")
+            strip_(rows) = [(r[1:8]..., r[10:end]...) for r in rows]
+            t2 = memory_traffic(mix, hw_counter_instructions(page("nolabel.csv", ["k(int)" => strip_(launch("Local", 0, 40))]; cols = nolabel)))
+            @test t2.accesses[3].space === :local && t2.accesses[3].local_sectors == 40 && t2.memory.local_generic_load == 10
+
+            # an executed count is needed, on every memory instruction
+            blank(rows, k) = [i in k ? (r[1], r[2], "n/a", r[4:end]...) : r for (i, r) in enumerate(rows)]
+            @test_throws "no executed counts" memory_traffic(mix, hw_counter_instructions(page("none.csv", ["k(int)" => blank(launch("Local", 0, 40), 1:6)]; cols)))
+            @test_throws "no executed count for LD.E at 0x20" memory_traffic(mix, hw_counter_instructions(page("hole.csv", ["k(int)" => blank(launch("Local", 0, 40), 3)]; cols)))
+
+            # an instruction the profiler labels as a memory access and the classifier does not know is counted, not dropped
+            exotic = [(0x00, "LDG.E R4, [R6]"), (0x10, "UTMALDG.1D [R2], [R8]"), (0x20, "EXIT")]
+            te = memory_traffic(instruction_mix(sass_listing(exotic), :nvidia), hw_counter_instructions(page("exotic.csv",
+                ["k(int)" => [(addr(0x00), exotic[1][2], 20, "Global", 640), (addr(0x10), exotic[2][2], 7, "Global", 224), (addr(0x20), exotic[3][2], 20, "-", 640)]])))
+            @test te.unclassified == 7 && te.memory.global_load == 20 && occursin("unclassified 7", sprint(show, te))
+
+            # the reader: the tool's messages are skipped; rows that would mislead the join are refused
+            ok = ["k(int)" => [(addr(0), "LDG.E R4, [R6]", 20, "Global", 640), (addr(16), "EXIT", 20, "-", 640)]]
+            good = page("good.csv", ok)
+            noisy = joinpath(dir, "noisy.csv")
+            write(noisy, "==WARNING== something about the collection\n" * read(good, String) * "==PROF== Report: x.ncu-rep\n")
+            @test length(only(hw_counter_instructions(noisy))) == 2
+            @test_throws "addresses must increase" hw_counter_instructions(page("dup.csv", ["k(int)" => [(addr(0), "LDG.E R4, [R6]", 20, "Global", 640), (addr(0), "NOP", 15, "-", 480)]]))
+            for combine in (true, false)
+                @test_throws "has no instructions" hw_counter_instructions(page("empty.csv", ["k(int)" => []]); combine)
+            end
+            write(noisy, read(good, String) * "\"Kernel Name\",\"l(int)\",\n")
+            @test_throws "no column header" hw_counter_instructions(noisy)
+        end
     end
 end

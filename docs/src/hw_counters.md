@@ -242,7 +242,7 @@ tool is not found; `GPUDIAGNOSTICS_COUNTER_TOOL` points at one outside `PATH` an
 | `:l2` | TCC hits / misses, fabric and HBM reads → does the working set live in L2 or HBM | L2 sector hit rate → `nvidia_l2_sector_hit_rate` |
 | `:stalls` | — (no per-reason counters; `:occupancy` splits waiting on data from waiting on the arbiter) | cycles per issued instruction spent in each warp stall reason → `nvidia_stall_<reason>` |
 | `:limiter` | — | speed of light (SM, memory, DRAM throughput as fractions of peak), achieved and theoretical occupancy, and the stalls → `hw_counter_limiter` |
-| `:traffic` | — | per instruction: executed count, run-time address space, sectors requested against ideal, local sectors, samples; and the kernel-level spill, local and global counters their sums reproduce → `hw_counter_instructions`, [`memory_traffic`](@ref) |
+| `:traffic` | — | per instruction: executed count, run-time address space, sectors addressed against ideal, local sectors, samples; and the kernel-level spill, local and global counters their sums are held against → `hw_counter_instructions`, [`memory_traffic`](@ref) |
 
 Each `CounterSet.notes` carries the long form: what the counters are (per-wave, per-thread,
 event counts, quad-cycles), the derived keys, the validation and the trap specific to that

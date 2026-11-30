@@ -59,11 +59,14 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
   out (`spaces = (:local, :generic)` lists them, without saying which go to that array);
   `functions = !is_exception_helper` drops the exception path's code. A static share is not an executed share.
 - **The measured join checks the code, not the name.** `memory_traffic(mix, ics)` refuses a profile whose
-  instruction count or memory opcodes differ from the listing (another specialization, target or package
-  version) and says why; pass the whole collection and it picks the matching kernel. Its counts are per
-  warp (`executed`) or per predicated-on thread (`thread_executed`, `bytes`). A sample lands on the
-  instruction that waits, not on the load, and the line table of a function that was not inlined can be
-  wrong: trust `function_name` there. The collection patches the code, so its durations are not timings.
+  instructions differ from the listing (predicate and opcode at every offset, operands on memory
+  instructions: another specialization, target or package version) and says why; pass the whole collection
+  and it picks the matching kernel. Its counts are per warp (`executed`) or per predicated-on thread
+  (`thread_executed`, `bytes`); an instruction whose predicate was never true is in no class. Sectors are
+  what the accesses address, not what reached L2 or DRAM: they rank demand, the hit rates and `:limiter`
+  say whether it limits. A sample is where the program counter was (a waiting warp is sampled at the
+  instruction that needs the value), and the line table of a function that was not inlined can be wrong:
+  trust `function_name` there. Durations of this collection are the profiler's, not timings.
 - **`compute_util` is per-vendor.** NVML = fraction of time any kernel was resident; amdgpu = closer to
   SM busy. Compare within a vendor only. `thread_fill_occupancy` is a static upper bound.
 - **Read busy medians.** `<col>_busy_mean` / `_busy_median` (rows with `compute_util ≥ 0.5`), not window

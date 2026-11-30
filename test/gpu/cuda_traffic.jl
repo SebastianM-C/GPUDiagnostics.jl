@@ -12,7 +12,8 @@ include(joinpath(@__DIR__, "traffic_probe.jl"))
     mixes = Dict(stem(ck.name) => kernel_instruction_mix(backend, ck; ir = false) for ck in cks)
     @test sort!(collect(keys(mixes))) == sort!(first.(launches))
     # what the listings say before anything is measured
-    @test all(a -> a.spill, filter(a -> a.space === :local, mixes["traffic_spill"].accesses))
+    capped = filter(a -> a.space === :local, mixes["traffic_spill"].accesses)
+    @test !isempty(capped) && all(a -> a.spill, capped)
     @test mixes["traffic_wide"].memory.spill_load > 0 && mixes["traffic_private"].memory.spill_load == 0
     @test any(a -> a.space === :generic && startswith(a.function_name, "julia_traffic_callee"), mixes["traffic_call"].accesses)
 
@@ -36,12 +37,14 @@ include(joinpath(@__DIR__, "traffic_probe.jl"))
         totals = Dict(kernel_name_stem(h.kernel) => h for h in hw_counter_kernels(dir; name = "traffic"))
         @info "traffic preset" passes = get(first(values(totals)).provenance, "passes", missing) metrics = first(ics).counters
 
-        # this process's listing joined with the other process's profile, as the docstring of
-        # `memory_traffic` has it; every class closes against the kernel-level counters
+        # This process's listing joined with the other process's profile, as the docstring of
+        # `memory_traffic` has it. Against the kernel-level counters of the same collection: executed
+        # instructions, local and global loads and stores, tagged spills (the counter also counts spills to
+        # shared memory; these kernels have no shared and no atomic access).
         traffic = Dict(k => memory_traffic(m, ics) for (k, m) in mixes)
         for (k, t) in traffic
             total(n) = Int(only(totals[k][n]))
-            @test t.executed == total("smsp__inst_executed.sum")
+            @test t.executed == total("smsp__inst_executed.sum") && t.unclassified == 0
             @test t.memory.spill_load + t.memory.spill_store == total("sass__inst_executed_register_spilling")
             @test (t.memory.local_load, t.memory.local_store) ==
                 (total("smsp__sass_inst_executed_op_local_ld.sum"), total("smsp__sass_inst_executed_op_local_st.sum"))
@@ -59,6 +62,7 @@ include(joinpath(@__DIR__, "traffic_probe.jl"))
         @test (s.executed, s.sectors, s.sectors_ideal) == (wN, 32wN, 4wN)               # every thread in its own sector
         g = sort!([a.sectors for a in ran(traffic["traffic_gather"]) if a.access.op === :load])
         @test g[1] == 4wN && 31wN < g[2] <= 32wN                                        # the index is coalesced, the gather is not
+        @test traffic["traffic_gather"].memory.global_load == 2wN
         p = traffic["traffic_private"]
         @test p.memory.local_load == 16wM && p.memory.spill_load + p.memory.spill_store == 0 && p.memory.local_generic_load == 0
         c = traffic["traffic_call"]

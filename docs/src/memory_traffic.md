@@ -176,35 +176,44 @@ memory_sites(t; spaces = (:local, :global))      # per source line, largest sect
 
 Nsight Compute collects a set of metrics per instruction address (`ncu --query-metrics-collection
 source` lists them); the `:traffic` preset of [`COUNTER_SETS`](@ref) asks for those and for the
-kernel-level counters their sums must reproduce. [`hw_counter_instructions`](@ref) reads them
+kernel-level counters their sums are held against. [`hw_counter_instructions`](@ref) reads them
 from the report's source page, and [`memory_traffic`](@ref) joins them onto the listing by the
 instruction offset. The listing comes from a compilation in this process and the profile from
-the process that ran under the profiler, so the join first checks that both describe the same
-code (the same number of instructions, the same memory opcode at the same offsets) and throws
-otherwise. Given the whole collection it picks the kernel whose code matches, which avoids
-matching names: the profiler prints a demangled signature, a recorded kernel has a Julia name.
+the process that ran under the profiler, so the join first holds one against the other: the
+same number of instructions, the same predicate and opcode at every offset, the same operands
+on every memory instruction. It throws otherwise. Given the whole collection it picks the kernel
+that passes, which avoids matching names: the profiler prints a demangled signature, a recorded
+kernel has a Julia name.
 
 Every memory instruction becomes a [`MeasuredAccess`](@ref):
 
 | field | from | meaning |
 |---|---|---|
-| `executed` | `inst_executed` | executions per warp |
+| `executed` | `inst_executed` | executions per warp, whatever the predicate |
 | `thread_executed` | `thread_inst_executed_true` | executions by threads whose predicate was true |
 | `space` | `memory_type` | the address space the access had when it ran: a generic access is in the space it went to |
-| `sectors`, `sectors_ideal` | `memory_l2_theoretical_sectors_global` and `_ideal` | 32-byte sectors a global access requested, and the number with a warp's threads in consecutive memory: 4 per warp for 32-bit data |
-| `local_sectors` | `memory_l2_theoretical_sectors_local` | sectors a local access requested |
-| `samples` | `smsp__pcsamp_sample_count` | warp samples taken at the instruction |
+| `bytes` | `memory_access_size_type` | `thread_executed` × the access width |
+| `sectors`, `sectors_ideal` | `memory_l2_theoretical_sectors_global` and `_ideal` | 32-byte sectors the global accesses addressed, and the number with the participating threads in consecutive memory: 4 per full warp for aligned 32-bit data |
+| `local_sectors` | `memory_l2_theoretical_sectors_local` | sectors the local accesses addressed |
+| `samples` | `smsp__pcsamp_sample_count` | periodic samples of the program counter taken at the instruction |
 
 `t.memory` holds the executed counts over [`TRAFFIC_CLASSES`](@ref): `local_*` with its
 `spill_*` subset (the tagged instructions) and its `local_generic_*` subset (generic
 instructions that went to local memory), `global_*` and `shared_*`. `t.executed` is the
-executed count of all instructions of the kernel, the denominator of a share.
+executed count of all instructions of the kernel, the denominator of a share. A memory
+instruction whose predicate was never true in any thread counts in `t.executed` and in no
+class: it accessed nothing, and the hardware counters leave it out as well. In eight of ten
+3D flux kernels of a particle-in-cell code one such `STL` was reached up to 1.9 million times
+(2.6 % of the kernel's local stores had it counted), and the kernel-level counter of executed
+local stores equals the sum without it.
 
 [`memory_sites`](@ref) of a `MemoryTraffic` is the site table with measured columns
-(`executed`, `share`, `bytes`, `sectors`, `sectors_ideal`, `local_sectors`, `samples`). `by`
-orders it: `:sectors` (the default) by the sectors requested, global and local together, which
-is the volume a memory-bound kernel is limited by; `:excess` by what a coalesced layout would
-save; `:executed`, `:bytes`, `:samples`, or a function of a row.
+(`executed`, `share`, `bytes`, `sectors`, `sectors_ideal`, `excess`, `local_sectors`,
+`samples`). `by` orders it: `:sectors` (the default) by the sectors addressed, global and local
+together; `:excess` by the sectors beyond the ideal number; `:executed`, `:bytes`, `:samples`,
+or a function of a row. The sector counts are the tool's theoretical ones, what the accesses
+address: they rank demand. Whether that demand is what limits the kernel is a question for the
+cache hit rates and throughputs of the same kernel (the `:limiter` preset).
 
 ### What the calibration kernels show
 
@@ -215,31 +224,65 @@ suite joins with the package's listings of the same kernels:
 
 | kernel | measured |
 |---|---|
-| a load through a random permutation | the gathered load requested 1,048,477 sectors where 131,072 would do (32 per warp against 4); the index load and the store requested 131,072 each |
+| a load through a random permutation | the gathered load addressed 1,048,477 sectors where 131,072 would do (32 per warp against 4); the index load and the store 131,072 each |
 | an aggregate passed to a device function that was not inlined | 32,768 local stores in the kernel; the callee's 2,048 reads are generic instructions that went to local memory; no spill |
 | 24 `Float64` values live across a loop under a 32-register cap | every local access is a tagged spill: 1,531,904 executions, the value of `sass__inst_executed_register_spilling` |
 
-In all three the per-instruction sums reproduce the kernel-level counters of the same collection
-exactly: executed instructions, local and global loads and stores, sectors. The second row is
-the case the static view cannot settle: by count the callee's read ties with the kernel's own
-store (one per warp each), by sectors it is six times larger, because each thread reads a
-different element of its private copy.
+In all three the per-instruction sums equal the kernel-level counters of the same collection:
+executed instructions, local and global loads and stores, tagged spills, and the sector totals.
+The kernels have no shared-memory and no atomic access, so those classes are not calibrated.
+
+The second row is the case the static view cannot settle. The kernel fills its 16-element
+tuple with 16 stores at fixed offsets; the callee reads one element at an index that differs
+from thread to thread. Each of those 17 instructions runs once per warp and moves 8 bytes per
+thread. A store addresses 16,384 sectors (8 per warp, the ideal for 64-bit data); the read
+addresses 105,506 (51.5 per warp). By executed count the read is 1 in 17 of the site's local
+traffic, by sectors it is 29 %. The count fits a layout of local memory with the 32-bit words of
+a warp's threads side by side: one offset is then one contiguous run, and 16 possible offsets
+spread a warp over 4 × 2 × 16 × (1 − (15/16)⁸) ≈ 51.6 sectors. That layout is inferred from
+these two numbers, not documented.
 
 ### Limits of the measured view
 
 - **NVIDIA only.** The counter definitions of rocprofv3 (`counter_defs.yaml` of rocprofiler-sdk
   in ROCm 7.0 and 7.2) list no scratch or spill counter for gfx942, gfx950 or gfx1100; that was
   read from the definitions, not checked on hardware.
-- **Not a timing.** The per-instruction metrics are collected by patching the kernel's code, in
-  five replay passes per launch on sm_90: profile a window, and read counts, not durations.
-- **A sample lands on the instruction that waits.** That is the consumer of a load, not the
-  load: read `samples` per function or loop, and `sectors` per line.
+- **Counts, not timings.** The collection replays every launch several times (five passes on
+  sm_90 with Nsight Compute 2026.1.0 and on sm_80 with 2026.3.1), so the counts agree with each
+  other when a launch does the same work in every pass, and the durations are the profiler's.
+  In kernels that scatter with atomics onto a shared grid, the executed instructions summed
+  over the per-instruction pass and the kernel-level `smsp__inst_executed` differed by up to 1
+  in 100,000, in either direction, while the memory classes and the sectors were equal. The
+  spill counter needs Nsight Compute 2025.1 or newer.
+- **Sectors are addressed, not fetched.** A repeated access that the L1 cache serves counts its
+  sectors every time. `sectors_ideal` is for the threads that took part: fewer active threads
+  have a smaller ideal than 4 per warp.
+- **A sample is where the program counter was.** `samples` counts every state of the warp, and
+  a warp that waits for a load is sampled at the instruction that needs the value: in the
+  stride kernel 1,043 of 1,131 samples are on the store after the load. The site table has the
+  samples on memory instructions only; `t.samples` is the kernel's total.
+- **A predicate that is true in some executions only.** The profile has one executed count per
+  instruction. An instruction whose predicate was never true is left out of the classes; one
+  whose predicate was true in some executions and false for every thread in others counts all
+  of them, which the hardware counters may not. None was seen in the captures.
+- **Spills are the tagged local ones.** `spill_*` counts tagged instructions in local memory,
+  as a subset of `local_*`. `sass__inst_executed_register_spilling` also counts spills to
+  shared memory (0 in every capture here) and counts a tagged instruction at every execution,
+  whatever its predicate: in the eight kernels above it exceeds `spill_*` by exactly the
+  executions that were left out. Neither counts stack slots the compiler fills without the tag.
 - **The line table of a device function that was not inlined can be wrong.** In the fixture, the
   callee's read is filed under a line of another file. The function name is right:
   `MemoryAccess.function_name`, and the `functions` filter.
-- **The same-code check compares opcodes, not operands.** Two builds that differ only in
-  operands pass it.
-- **`sass__inst_executed_local_loads` and its siblings need the hardware counters.** Nsight
-  Compute derives them from `smsp__sass_inst_executed_op_local_ld` etc. and leaves them out of
-  the report, without a message, when those are not collected. The preset asks for the hardware
-  counters.
+- **The same-code check is of the code's shape.** Operands are compared on memory instructions
+  only (the two tools print branch targets and annotations differently), so two builds that
+  differ in a constant or a branch target pass, with every access at the same place.
+- **An instruction outside the classifier's table is counted, not attributed.**
+  `t.unclassified` is the executed count of instructions the profiler labels as memory accesses
+  and the listing does not classify (0 in every capture here).
+- **Launches are summed when they agree.** Two launches of one kernel in which a generic access
+  went to different address spaces stay two entries, and the join asks which one is meant.
+- **The export is the tool's own.** The reader takes whole kernels, one block per launch; a
+  report filtered to part of a kernel does not join.
+- **Derived metrics need their hardware counters.** Asked for `sass__inst_executed_local_loads`
+  without `smsp__sass_inst_executed_op_local_ld`, Nsight Compute 2026.1.0 left it out of the
+  report without a message. The preset asks for the hardware counters.

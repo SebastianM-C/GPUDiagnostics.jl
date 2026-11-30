@@ -133,8 +133,8 @@ abspath(PROGRAM_FILE) == (@__FILE__) && traffic_probe_main()
 #   stride   global loads 32768; sectors of the x load 32 x 32768 = 1048576 against 131072 ideal
 #   gather   global loads 2 x 32768; sectors of the x load about 32 x 32768 (two lanes can share a sector)
 #            against 131072 ideal; the idx load 131072 = ideal
-#   private  local loads through the run-time index 2048 x 16 = 32768, none of them a spill; local stores
-#            2048 x 32 (the 64 Float32 go in pairs)
+#   private  local loads through the run-time index 2048 x 16 = 32768, none of them a spill (the local stores
+#            that fill the tuple depend on the compiler: 2048 x 32 on sm_90, where the 64 Float32 go in pairs)
 #   call     local stores 2048 x 16 for the aggregate; the callee's 2048 reads are generic loads that the tool
 #            resolves to local; no tagged spill and a spill counter of 0
 #   wide     every local access a tagged spill; executed count on the tagged instructions = the spill counter

@@ -97,9 +97,10 @@ const _NCU_SOL = ["sm__throughput.avg.pct_of_peak_sustained_elapsed",
 # Memory traffic per instruction. The first group are source-level metrics: one value per
 # instruction address, read from the source page with `hw_counter_instructions` (the raw page
 # carries their sums over the kernel). The second are the kernel-level counters those sums
-# must reproduce. The local and global ones are the hardware counters: ncu derives
-# `sass__inst_executed_local_loads` and its siblings from them, and drops those from the report
-# without a message when the hardware counters are not collected.
+# are held against. The local and global ones are the hardware counters: ncu derives
+# `sass__inst_executed_local_loads` and its siblings from them. Asked for by their derived
+# names alone (ncu 2026.1.0, sm_90), they were missing from the report without a message; no
+# capture of that run is kept.
 const _NCU_INSTRUCTION = ["inst_executed", "thread_inst_executed_true", "memory_type", "memory_access_type",
     "memory_access_size_type", "memory_l2_theoretical_sectors_global", "memory_l2_theoretical_sectors_global_ideal",
     "memory_l2_theoretical_sectors_local", "smsp__pcsamp_sample_count"]
@@ -123,10 +124,11 @@ const _NCU_COUNTERS = Dict(
 # 2025.4.1, for :stalls the GPU suite's window probe with ncu 2026.3.1. :limiter is the same on sm_80: on sm_120 it
 # was only counted (15) before it collected the SM clock.
 const _NCU_PASSES = Dict(:issue => 1, :occupancy => 1, :memory => 1, :fp64 => 3, :l2 => 3, :stalls => 7, :limiter => 11,
-    :traffic => 5)   # on sm_90 with ncu 2026.1.0
+    :traffic => 5)   # on sm_90 with ncu 2026.1.0 and on sm_80 with 2026.3.1
 
 const _NCU_VALIDATED = Dict(
-    :traffic => ["sm_90 / ncu 2026.1.0 / calibration kernels with known counts (test/gpu/traffic_probe.jl), 5 passes"],
+    :traffic => ["sm_90 / ncu 2026.1.0 / calibration kernels with known counts (test/gpu/traffic_probe.jl), 5 passes",
+        "sm_80 / ncu 2026.3.1 / the same kernels, 5 passes"],
     :stalls => ["sm_120 / ncu 2026.3.1 / window probe, 7 passes", "sm_80 / ncu 2026.3.1 / window probe, 6 passes"],
     :limiter => ["sm_80 / ncu 2026.3.1 / window probe, 11 passes",
         "sm_120 / ncu 2026.3.1 / window probe, 15 passes, without sm__cycles_elapsed.avg.per_second"],
@@ -167,20 +169,26 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "a large ratio in a kernel that runs for microseconds still costs nothing. A stall reason says what " *
         "warps waited on, not that the wait limits the kernel: hold it against the throughputs (:limiter).",
     :traffic => "Memory traffic per instruction: for every instruction address the executed count per WARP " *
-        "(inst_executed) and per predicated-on thread (thread_inst_executed_true), the address space a memory " *
-        "access had when it ran (memory_type: a generic LD/ST is resolved to where it went), its direction " *
-        "and width, the sectors it requested against the ideal number (memory_l2_theoretical_sectors_global " *
-        "and _ideal: 4 per warp for a unit-stride Float32 load, 32 for a gather), the local sectors, and the " *
-        "warp samples taken at it (smsp__pcsamp_sample_count: a sample lands on the instruction that waits, " *
-        "which is the consumer of a load, not the load). These are in the .ncu-rep, not in the raw CSV, which " *
-        "has their kernel sums only: export them with hw_counter_source_command and read them with " *
-        "hw_counter_instructions. The kernel-level counters next to them are what the per-instruction sums must " *
-        "reproduce: sass__inst_executed_register_spilling (executed spill stores and refills; it does not count " *
-        "the call ABI or untagged stack slots) and smsp__sass_inst_executed_op_local_ld / _local_st / " *
-        "_global_ld / _global_st (loads and stores by the address space at run time: LDL plus the generic LD " *
-        "that went to local memory; ncu derives sass__inst_executed_local_loads etc. from them and omits " *
-        "those when they are not collected). Counts are exact under replay. The per-instruction metrics are " *
-        "collected by patching the kernel's code, so the duration of this collection is not a timing.",
+        "(inst_executed, whatever the predicate) and per predicated-on thread (thread_inst_executed_true), the " *
+        "address space a memory access had when it ran (memory_type: a generic LD/ST is resolved to where it " *
+        "went), its direction and width, the sectors its global accesses addressed against the ideal number " *
+        "(memory_l2_theoretical_sectors_global and _ideal: 4 per full warp for a unit-stride Float32 load, 32 " *
+        "for a gather), the local sectors, and the periodic program-counter samples taken at it " *
+        "(smsp__pcsamp_sample_count, in any state of the warp: a warp that waits for a load is sampled at the " *
+        "instruction that needs the value). The sector metrics are the tool's theoretical counts: what the " *
+        "accesses address, not what reached L2 or DRAM. All of these are in the report file, not in the raw CSV, " *
+        "which has their kernel sums only: export them with hw_counter_source_command and read them with " *
+        "hw_counter_instructions. The kernel-level counters next to them are what the per-instruction sums are " *
+        "held against: sass__inst_executed_register_spilling (executed spill stores and refills, local and " *
+        "shared memory together; it does not count the call ABI or untagged stack slots; a metric of Nsight " *
+        "Compute 2025.1 and newer) and smsp__sass_inst_executed_op_local_ld / _local_st / _global_ld / " *
+        "_global_st (loads and stores by the address space at run time: LDL plus the generic LD that went to " *
+        "local memory, without an instruction whose predicate was false in every thread). The counts come from " *
+        "replayed passes of each launch (five on sm_90 and sm_80), so they agree with each other when the " *
+        "launch does the same work in every pass (kernels with atomics on shared data differed by up to 1 in " *
+        "100,000 executed instructions between passes). The spill counter counts a tagged instruction at every " *
+        "execution, whatever its predicate. The duration of this collection is the profiler's, not a timing of " *
+        "the kernel.",
     :limiter => "What limits the kernel: speed of light (sm__throughput, gpu__compute_memory_throughput and " *
         "gpu__dram_throughput as fractions of their sustained peak over the elapsed cycles → " *
         "nvidia_sm_throughput, nvidia_memory_throughput, nvidia_dram_throughput), achieved and theoretical " *

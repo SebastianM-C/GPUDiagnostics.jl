@@ -39,3 +39,6 @@ fixed values. The tests hold the per-instruction sums against its kernel-level c
 | `spill` | 2,646,016 | 765,952 / 765,952 | 2,048 / 2,048 | 1,531,904 |
 
 Local and global loads and stores are `smsp__sass_inst_executed_op_local_ld.sum` and its siblings.
+None of the three kernels executes a predicated memory instruction, a shared-memory access or an
+atomic: the capture says nothing about those. Instruction addresses and branch targets are the
+GPU virtual addresses of that run.

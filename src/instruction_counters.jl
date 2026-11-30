@@ -31,7 +31,9 @@ Nsight Compute's source page. Fields:
   order: the key of [`MemoryAccess`](@ref)`.offset`;
 - `instructions` — the SASS text of every instruction (predicate, opcode, operands);
 - `counters` and `values` — the names of the numeric metrics and their values, one row per
-  instruction and one column per metric (`missing` where the tool printed none);
+  instruction and one column per metric (`missing` where the tool printed none). Values are
+  `Float64`: a count is exact below 2^53. Over several launches a cell is the sum of the
+  launches that printed a value;
 - `labels` — the descriptive metrics, whose names end in `_type` (`memory_type`: the address
   space the access had when it ran, `memory_access_type`, `memory_access_size_type`), as strings
   per instruction, empty where the tool printed none.
@@ -99,6 +101,13 @@ function _sass_text_parts(text::AbstractString)
 end
 _sass_text_opcode(text::AbstractString) = _sass_text_parts(text)[2]
 
+# The instructions of a profile as lines of `InstructionMix.code`: what makes two launches, or a
+# launch and a listing, the same code.
+_profile_code(offsets, instructions) = map(offsets, instructions) do o, text
+    pred, op, operands = _sass_text_parts(text)
+    _code_line(o, pred, op, operands)
+end
+
 # Descriptive per-instruction metrics: their values name a kind, they do not count.
 _is_label_metric(name::AbstractString) = endswith(name, "_type")
 _label_cell(s::AbstractString) = (t = strip(s); lowercase(t) in _MISSING_CELLS ? "" : String(t))
@@ -114,35 +123,47 @@ end
 
 function _read_source_page(path::AbstractString)
     blocks = _SourceBlock[]
-    kernel = nothing
+    kernel = nothing            # the name of a block whose column header has not come yet
     header = nothing
+    at(n) = "$(basename(path)):$n"
     for (n, raw) in enumerate(eachline(path))
         line = rstrip(raw, '\r')
         isempty(strip(line)) && continue
+        startswith(line, "==") && continue      # the tool's own messages (`==WARNING== …`) go to the same log file
         f = _csv_fields(line)
         if f[1] == "Kernel Name"
-            length(f) >= 2 || throw(ArgumentError("$(basename(path)):$n: a kernel block without a name"))
+            kernel === nothing || throw(ArgumentError("$(at(n)): the kernel block before this one has no column header"))
+            length(f) >= 2 || throw(ArgumentError("$(at(n)): a kernel block without a name"))
             kernel = f[2]
             header = nothing
         elseif f[1] == "Address"
-            kernel === nothing && throw(ArgumentError("$(basename(path)):$n: a column header before any kernel block"))
-            length(f) >= 2 && f[2] == "Source" || throw(ArgumentError("$(basename(path)):$n: expected the columns Address, Source, …; " *
+            kernel === nothing && throw(ArgumentError("$(at(n)): a column header without a kernel name before it"))
+            length(f) >= 2 && f[2] == "Source" || throw(ArgumentError("$(at(n)): expected the columns Address, Source, …; " *
                 "export the SASS view (`--page source --print-source sass`)"))
             header = f
             push!(blocks, _SourceBlock(kernel, f[3:end], UInt64[], String[], Vector{String}[]))
+            kernel = nothing
         elseif startswith(f[1], "0x")
-            header === nothing && throw(ArgumentError("$(basename(path)):$n: an instruction row before its column header"))
-            length(f) == length(header) || throw(ArgumentError("$(basename(path)):$n: row with $(length(f)) fields, header has $(length(header))"))
+            header === nothing && throw(ArgumentError("$(at(n)): an instruction row before its column header"))
+            length(f) == length(header) || throw(ArgumentError("$(at(n)): row with $(length(f)) fields, header has $(length(header))"))
             b = blocks[end]
-            push!(b.addresses, parse(UInt64, f[1]))
+            a = parse(UInt64, f[1])
+            # the join looks an instruction up by its offset: two rows at one address would be one of them
+            isempty(b.addresses) || a > b.addresses[end] || throw(ArgumentError("$(at(n)): instruction addresses must increase " *
+                "within a kernel block, got $(f[1]) after 0x$(string(b.addresses[end]; base = 16))"))
+            push!(b.addresses, a)
             push!(b.instructions, String(strip(f[2])))
             push!(b.rows, f[3:end])
         else
-            throw(ArgumentError("$(basename(path)):$n: not a source-page row (starts with $(repr(first(f[1], 24)))); " *
+            throw(ArgumentError("$(at(n)): not a source-page row (starts with $(repr(first(f[1], 24)))); " *
                 "this reader takes the export of `hw_counter_source_command`, not the raw page"))
         end
     end
+    kernel === nothing || throw(ArgumentError("$(basename(path)): the last kernel block has no column header (a truncated export?)"))
     isempty(blocks) && throw(ArgumentError("$(basename(path)) has no kernel block: is it the source page of a collection with per-instruction metrics?"))
+    for b in blocks
+        isempty(b.addresses) && throw(ArgumentError("$(basename(path)): the kernel block of $(first(split(b.kernel, '('))) has no instructions"))
+    end
     return blocks
 end
 
@@ -150,7 +171,6 @@ end
 function _instruction_counters(blocks::Vector{_SourceBlock})
     b1 = first(blocks)
     n = length(b1.addresses)
-    n > 0 || throw(ArgumentError("kernel block without instructions: $(first(split(b1.kernel, '(')))"))
     offsets = [Int(a - b1.addresses[1]) for a in b1.addresses]
     names = String[]
     for b in blocks, h in b.header
@@ -188,23 +208,48 @@ per-instruction metrics: the `:traffic` preset of [`COUNTER_SETS`](@ref), or nam
 `memory_l2_theoretical_sectors_global`, …) in `metrics`. NVIDIA only: there is no AMD
 counterpart.
 
+The export must be the tool's own: one block per profiled launch with the kernel's whole code,
+addresses increasing. Lines of the tool's messages (`==WARNING== …`) are skipped; anything else
+that is not a block is an `ArgumentError`.
+
 With `combine = true` the launches of one kernel become one [`InstructionCounters`](@ref), in
 order of first appearance, with every numeric metric summed over them. That is right for
 counts (executed instructions, sectors, samples) and wrong for ratios (`derived__*`): read
-those per launch with `combine = false`, which returns one entry per profiled launch. Launches
-are the same kernel when they have the same name and the same opcode at every offset; one name
-with different code (a kernel recompiled between launches) stays separate entries.
+those per launch with `combine = false`, which returns one entry per profiled launch.
+
+Launches are summed when they have the same name and the same instruction (predicate, opcode,
+operands) at every offset, and when no instruction has two different descriptive values. One
+name with different code (a kernel recompiled between launches) stays separate entries, and so
+do two launches in which one generic access went to different address spaces: it could not be
+one row. The name is the one the tool printed; a collection that renames or shortens kernel
+names can give two kernels one name, and they are still told apart by their code.
 """
 function hw_counter_instructions(path::AbstractString; combine::Bool = true)
     blocks = _read_source_page(path)
     combine || return [_instruction_counters([b]) for b in blocks]
-    code(b) = (b.addresses .- first(b.addresses), map(_sass_text_opcode, b.instructions))
     groups = Vector{_SourceBlock}[]
-    codes = []
+    keys_ = Tuple{String, Vector{String}}[]
+    labels = Dict{String, Vector{String}}[]      # per group: the descriptive values seen so far
     for b in blocks
-        c = code(b)
-        i = findfirst(k -> groups[k][1].kernel == b.kernel && codes[k] == c, eachindex(groups))
-        i === nothing ? (push!(groups, [b]); push!(codes, c)) : push!(groups[i], b)
+        key = (b.kernel, _profile_code(b.addresses .- first(b.addresses), b.instructions))
+        i = findfirst(k -> keys_[k] == key && _labels_agree(labels[k], b), eachindex(groups))
+        i === nothing && (push!(groups, _SourceBlock[]); push!(keys_, key); push!(labels, Dict{String, Vector{String}}()); i = length(groups))
+        push!(groups[i], b)
+        _merge_labels!(labels[i], b)
     end
     return map(_instruction_counters, groups)
+end
+
+_block_labels(b::_SourceBlock) = ((h, [_label_cell(r[j]) for r in b.rows]) for (j, h) in enumerate(b.header) if _is_label_metric(h))
+# no instruction with two different descriptive values (an empty one says nothing: the instruction did not run)
+_labels_agree(seen, b::_SourceBlock) = all(_block_labels(b)) do (h, col)
+    old = get(seen, h, nothing)
+    old === nothing || all(i -> isempty(col[i]) || isempty(old[i]) || col[i] == old[i], eachindex(col))
+end
+function _merge_labels!(seen, b::_SourceBlock)
+    for (h, col) in _block_labels(b)
+        old = get!(seen, h, col)
+        old === col || foreach(i -> isempty(old[i]) && (old[i] = col[i]), eachindex(col))
+    end
+    return seen
 end
