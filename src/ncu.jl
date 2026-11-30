@@ -94,6 +94,20 @@ const _NCU_SOL = ["sm__throughput.avg.pct_of_peak_sustained_elapsed",
     "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed", "sm__cycles_elapsed.avg.per_second",
     "sm__warps_active.avg.pct_of_peak_sustained_active", "sm__maximum_warps_per_active_cycle_pct"]
 
+# Memory traffic per instruction. The first group are source-level metrics: one value per
+# instruction address, read from the source page with `hw_counter_instructions` (the raw page
+# carries their sums over the kernel). The second are the kernel-level counters those sums
+# are held against. The local and global ones are the hardware counters: ncu derives
+# `sass__inst_executed_local_loads` and its siblings from them. Asked for by their derived
+# names alone (ncu 2026.1.0, sm_90), they were missing from the report without a message; no
+# capture of that run is kept.
+const _NCU_INSTRUCTION = ["inst_executed", "thread_inst_executed_true", "memory_type", "memory_access_type",
+    "memory_access_size_type", "memory_l2_theoretical_sectors_global", "memory_l2_theoretical_sectors_global_ideal",
+    "memory_l2_theoretical_sectors_local", "smsp__pcsamp_sample_count"]
+const _NCU_TRAFFIC_TOTALS = ["smsp__inst_executed.sum", "sass__inst_executed_register_spilling",
+    "smsp__sass_inst_executed_op_local_ld.sum", "smsp__sass_inst_executed_op_local_st.sum",
+    "smsp__sass_inst_executed_op_global_ld.sum", "smsp__sass_inst_executed_op_global_st.sum"]
+
 const _NCU_COUNTERS = Dict(
     :issue => ["gpu__time_duration.sum", "smsp__inst_executed.sum", "smsp__thread_inst_executed.sum"],
     :occupancy => ["gpu__time_duration.sum", "sm__warps_active.avg.pct_of_peak_sustained_active"],
@@ -104,13 +118,17 @@ const _NCU_COUNTERS = Dict(
     :l2 => ["gpu__time_duration.sum", "lts__t_sector_hit_rate.pct"],
     :stalls => ["gpu__time_duration.sum"; _NCU_STALLS],
     :limiter => ["gpu__time_duration.sum"; _NCU_SOL; _NCU_STALLS],
+    :traffic => ["gpu__time_duration.sum"; _NCU_TRAFFIC_TOTALS; _NCU_INSTRUCTION],
 )
 # Replay passes of each preset where they were counted on sm_120: bounded FMA probe with ncu
 # 2025.4.1, for :stalls the GPU suite's window probe with ncu 2026.3.1. :limiter is the same on sm_80: on sm_120 it
 # was only counted (15) before it collected the SM clock.
-const _NCU_PASSES = Dict(:issue => 1, :occupancy => 1, :memory => 1, :fp64 => 3, :l2 => 3, :stalls => 7, :limiter => 11)
+const _NCU_PASSES = Dict(:issue => 1, :occupancy => 1, :memory => 1, :fp64 => 3, :l2 => 3, :stalls => 7, :limiter => 11,
+    :traffic => 5)   # on sm_90 with ncu 2026.1.0 and on sm_80 with 2026.3.1
 
 const _NCU_VALIDATED = Dict(
+    :traffic => ["sm_90 / ncu 2026.1.0 / calibration kernels with known counts (test/gpu/traffic_probe.jl), 5 passes",
+        "sm_80 / ncu 2026.3.1 / the same kernels, 5 passes"],
     :stalls => ["sm_120 / ncu 2026.3.1 / window probe, 7 passes", "sm_80 / ncu 2026.3.1 / window probe, 6 passes"],
     :limiter => ["sm_80 / ncu 2026.3.1 / window probe, 11 passes",
         "sm_120 / ncu 2026.3.1 / window probe, 15 passes, without sm__cycles_elapsed.avg.per_second"],
@@ -150,6 +168,27 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "The ratios are per issued instruction, so they compare kernels with different instruction counts; " *
         "a large ratio in a kernel that runs for microseconds still costs nothing. A stall reason says what " *
         "warps waited on, not that the wait limits the kernel: hold it against the throughputs (:limiter).",
+    :traffic => "Memory traffic per instruction: for every instruction address the executed count per WARP " *
+        "(inst_executed, whatever the predicate) and per predicated-on thread (thread_inst_executed_true), the " *
+        "address space a memory access had when it ran (memory_type: a generic LD/ST is resolved to where it " *
+        "went), its direction and width, the sectors its global accesses addressed against the ideal number " *
+        "(memory_l2_theoretical_sectors_global and _ideal: 4 per full warp for a unit-stride Float32 load, 32 " *
+        "for a gather), the local sectors, and the periodic program-counter samples taken at it " *
+        "(smsp__pcsamp_sample_count, in any state of the warp; no stall reason comes with it, and the counts " *
+        "differ from run to run). The sector metrics are the tool's theoretical counts: what the " *
+        "accesses address, not what reached L2 or DRAM. All of these are in the report file, not in the raw CSV, " *
+        "which has their kernel sums only: export them with hw_counter_source_command and read them with " *
+        "hw_counter_instructions. The kernel-level counters next to them are what the per-instruction sums are " *
+        "held against: sass__inst_executed_register_spilling (executed spill stores and refills, local and " *
+        "shared memory together; it does not count the call ABI or untagged stack slots; a metric of Nsight " *
+        "Compute 2025.1 and newer) and smsp__sass_inst_executed_op_local_ld / _local_st / _global_ld / " *
+        "_global_st (loads and stores by the address space at run time: LDL plus the generic LD that went to " *
+        "local memory, without an instruction whose predicate was false in every thread). The counts come from " *
+        "replayed passes of each launch (five on sm_90 and sm_80), so they agree with each other when the " *
+        "launch does the same work in every pass (kernels with atomics on shared data differed by up to 1 in " *
+        "100,000 executed instructions between passes). The spill counter counts a tagged instruction at every " *
+        "execution, whatever its predicate. The duration is the profiler's measurement under its own " *
+        "conditions, not a benchmark.",
     :limiter => "What limits the kernel: speed of light (sm__throughput, gpu__compute_memory_throughput and " *
         "gpu__dram_throughput as fractions of their sustained peak over the elapsed cycles → " *
         "nvidia_sm_throughput, nvidia_memory_throughput, nvidia_dram_throughput), achieved and theoretical " *
@@ -166,8 +205,10 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
 
 Intent-based presets: `COUNTER_SETS[:amd][:issue]` / `COUNTER_SETS[:nvidia][:issue]`,
 plus `:occupancy`, `:memory`, `:fp64`, and `:l2` for both vendors, and on NVIDIA `:stalls`
-(warp stall reasons, see [`NVIDIA_STALL_REASONS`](@ref)) and `:limiter` (speed of light,
-occupancy and stalls: the inputs of [`hw_counter_limiter`](@ref)). AMD has no per-reason stall
+(warp stall reasons, see [`NVIDIA_STALL_REASONS`](@ref)), `:limiter` (speed of light,
+occupancy and stalls: the inputs of [`hw_counter_limiter`](@ref)) and `:traffic` (memory
+traffic per instruction, read with [`hw_counter_instructions`](@ref) and joined onto a listing
+by [`memory_traffic`](@ref)). AMD has no per-reason stall
 counters; its `:occupancy` preset splits wave time into issuing, waiting on the arbiter and
 waiting on data. Each value is a [`CounterSet`](@ref) whose
 `notes` say what the preset answers, how its raw values must be read (which counters are

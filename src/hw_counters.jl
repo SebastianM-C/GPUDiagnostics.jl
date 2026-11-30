@@ -166,7 +166,7 @@ window or `launch_count`.
 [`hw_counter_window`](@ref) (or the workload's own `cuProfilerStart` / `cuProfilerStop`)
 are profiled, which selects a steady-state window without counting launches.
 
-NVIDIA writes `<name>_ncu.csv` and `<name>.ncu-rep`; AMD writes `<name>_counter_collection.csv`
+NVIDIA writes `<name>_ncu.csv` and `<name>.ncu-rep` (`<name>.ncu-repz` with Nsight Compute 2026.3.1); AMD writes `<name>_counter_collection.csv`
 and its companion files. Preset metric availability and pass counts depend on architecture.
 Profiling can replay/serialize work and change cache state; profiled times are not ordinary
 execution times. Filter and warm up a small workload explicitly.
@@ -333,7 +333,8 @@ end
 
 """    hw_counter_export_command(report; output, executable = "ncu") -> Cmd
 
-Explicitly export a `.ncu-rep` to raw CSV with the system tool. This returns a command;
+Explicitly export a report (`.ncu-rep`, or `.ncu-repz` as Nsight Compute 2026.3.1 writes it) to
+raw CSV with the system tool. This returns a command;
 [`hw_counters`](@ref) itself never invokes external software. Output is overwritten by ncu.
 """
 function hw_counter_export_command(report::AbstractString; output::AbstractString, executable::AbstractString = "ncu")
@@ -342,7 +343,7 @@ end
 
 """
     hw_counters(path; vendor = nothing, name = nothing, kernel = nothing, slots = nothing,
-                device_overrides = Dict(), provenance = Dict()) -> HWCounters
+                device_overrides = Dict(), provenance = Dict(), required_metrics = nothing) -> HWCounters
     hw_counters(vendor::Symbol, path; kwargs...)
 
 Parse raw CSV, without GPU packages or system tools. `path` is an AMD collection directory
@@ -354,7 +355,10 @@ ONE full kernel name. Without it, exactly one user kernel must be present.
 `device_overrides` maps native device IDs to dictionaries of known properties, e.g.
 `Dict(1 => Dict("n_xcd" => 8, "wave_size" => 64))`. Unknown properties stay missing.
 `required_metrics` optionally requires finite values of each listed counter on every
-selected dispatch; use the preset's `.metrics` to detect silently omitted tool metrics.
+selected dispatch; use the preset's `.metrics` to detect silently omitted tool metrics. That
+does not work for `:traffic`: its per-instruction metrics are in the report, not in this CSV,
+and three of them are labels without a value (`memory_type`, `memory_access_type`,
+`memory_access_size_type`).
 `provenance` can record `tool_version`, `clock_control`, `cache_control`, `replay_mode`,
 and `counter_set`; only allowlisted measurement fields are retained, never commands or paths.
 """
@@ -373,8 +377,9 @@ hw_counters(v::Symbol, path::AbstractString; kwargs...) = hw_counters(path; vend
 Parse a collection that profiled several kernels (a window of a whole step, a section-set
 run) into one [`HWCounters`](@ref) per full kernel name, in the order the kernels first
 appear. `kernel` (substring or regex) keeps only the matching names; without it every kernel
-but AMD's runtime blit kernels is kept. The other keywords are those of
-[`hw_counters`](@ref); `slots` is not accepted, since it differs per kernel. Group and rank
+but AMD's runtime blit kernels is kept. `vendor`, `name`, `device_overrides` and `provenance`
+are those of [`hw_counters`](@ref); `slots` and `required_metrics` are not accepted (the first
+differs per kernel, and a metric can be absent for one kernel of a collection). Group and rank
 the result with [`hw_counter_by_kernel`](@ref).
 """
 function hw_counter_kernels(path::AbstractString; vendor = nothing, name = nothing, kernel = nothing,
@@ -402,7 +407,22 @@ function _counter_collection(path::AbstractString; vendor = nothing, name = noth
         name === nothing || prefix == name || continue
         push!(candidates, (toolvendor, file))
     end
-    length(candidates) == 1 || throw(ArgumentError("expected one counter collection, found $(length(candidates)); select vendor/name or pass a CSV file"))
+    if isempty(candidates)
+        # a file the profiler wrote without a counter table: the one passed, or the named collection's
+        bare = [f for f in files if endswith(f, ".csv") && (isfile(path) || (name !== nothing && startswith(basename(f), name))) &&
+            _counter_csv_vendor(f) === nothing]
+        for f in bare
+            errors = collect(Iterators.take((strip(l) for l in eachline(f) if startswith(strip(l), "==ERROR==")), 3))
+            isempty(errors) || throw(ArgumentError("$f has no counter table; the profiler reported: $(join(errors, " "))"))
+        end
+        isempty(bare) || throw(ArgumentError(
+            "$(first(bare)) has no counter table: neither a rocprofv3 nor an Nsight Compute header. " *
+            "A collection that has not finished, or that failed, leaves only the tool's messages there"))
+        throw(ArgumentError("no counter collection at $path" * (vendor === nothing && name === nothing ? "" : " for the given vendor/name") *
+            ": expected a rocprofv3 or Nsight Compute raw CSV (`.csv`), or a directory that holds one"))
+    end
+    length(candidates) == 1 || throw(ArgumentError("expected one counter collection, found $(length(candidates)) " *
+        "($(join((basename(f) for (_, f) in candidates), ", "))); select one with vendor and/or name, or pass its CSV file"))
     v, file = only(candidates)
     return (file, (v === :amd ? _parse_rocprof(file; device_overrides) : _parse_ncu(file; device_overrides))...)
 end
@@ -414,7 +434,12 @@ function _counter_csv_vendor(file)
     for line in eachline(file)
         startswith(strip(line), "==") && continue
         isempty(strip(line)) && continue
-        f = _csv_fields(rstrip(line, '\r'))
+        f = try
+            _csv_fields(rstrip(line, '\r'))
+        catch e
+            e isa ArgumentError || rethrow()
+            return nothing          # not a CSV this package reads: another file of the directory
+        end
         "Dispatch_Id" in f && "Counter_Name" in f && return :amd
         "ID" in f && "Kernel Name" in f && ("Metric Name" in f || any(c -> occursin("__", c), f)) && return :nvidia
         return nothing

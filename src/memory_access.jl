@@ -320,13 +320,19 @@ is_exception_helper(name::AbstractString) = name in _RUNTIME_EXCEPTION_HELPERS |
 _site_string(f::Nothing) = "(no line info)"
 _site_string(f) = string(f.file, ":", f.line)
 
+# One row of the static site table. A fixed type, so a table without rows has the columns of one with rows.
+const _StaticSiteRow = @NamedTuple{site::String, file::Union{Missing, String}, line::Union{Missing, Int}, accesses::Int,
+    loads::Int, stores::Int, atomics::Int, spills::Int, bytes::Int, hot_loop::Int, spaces::Vector{Symbol},
+    opcodes::Vector{String}, stack::Vector{SourceFrame}}
+
 """
-    memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop = false, functions = Returns(true)) -> Vector{NamedTuple}
+    memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop = false, functions = Returns(true)) -> Vector{<:NamedTuple}
 
 The memory instructions of a static instruction mix ([`instruction_mix`](@ref) /
 [`kernel_instruction_mix`](@ref)) in `spaces` (any of [`MEMORY_SPACES`](@ref)), grouped by
 source site: `frame(access.stack)` (default [`user_frame`](@ref)). One row per site, as a
-vector of named tuples (a Tables.jl table), ordered by hot-loop accesses, then by accesses:
+vector of named tuples (a Tables.jl table), ordered by hot-loop accesses, then by accesses. The
+rows have one type whatever they hold, so a table without rows has the same columns:
 
 - `site` (`"file:line"`, `"(no line info)"` for instructions without a line), `file`, `line`;
 - `accesses`, `loads`, `stores`, `atomics`, `spills` (the accesses the register allocator
@@ -369,7 +375,7 @@ function memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop::Boo
         haskey(groups, k) || (push!(order, k); groups[k] = MemoryAccess[]; frames[k] = f)
         push!(groups[k], a)
     end
-    rows = map(order) do k
+    rows = convert(Vector{_StaticSiteRow}, map(order) do k
         as = groups[k]
         f = frames[k]
         (; site = k, file = f === nothing ? missing : String(f.file), line = f === nothing ? missing : Int(f.line),
@@ -377,8 +383,7 @@ function memory_sites(mix; spaces = (:local,), frame = user_frame, hot_loop::Boo
             atomics = count(a -> a.op === :atomic, as), spills = count(a -> a.spill, as),
             bytes = sum(a -> a.op === :atomic ? 0 : a.bytes, as), hot_loop = count(a -> a.hot_loop, as),
             spaces = unique!([a.space for a in as]), opcodes = unique!([a.opcode for a in as]), stack = copy(first(as).stack))
-    end
-    isempty(rows) && return NamedTuple[]      # still a (rowless) Tables.jl table
+    end)
     sort!(rows; by = r -> (-r.hot_loop, -r.accesses))
     return rows
 end

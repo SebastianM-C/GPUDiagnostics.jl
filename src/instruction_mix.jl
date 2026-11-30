@@ -125,8 +125,9 @@ Result of [`instruction_mix`](@ref): the static instruction counts of one disass
 the classifier's coverage (`unclassified`, `unclassified_opcodes`, `coverage`), the parsed block
 count and the loop nest (`loops::Vector{MixLoop}`, `hot_loop::Union{Nothing, MixLoop}`,
 `hot_loop_confidence`, `llvm_loops_agree::Union{Missing, Bool}`), the memory breakdown
-(`memory` over [`MEMORY_CLASSES`](@ref), `accesses::Vector{MemoryAccess}`, `line_info`). See
-[`instruction_mix`](@ref) for the meaning of each field.
+(`memory` over [`MEMORY_CLASSES`](@ref), `accesses::Vector{MemoryAccess}`, `line_info`) and
+`code`, the instruction sequence the mix was read from. See [`instruction_mix`](@ref) for the
+meaning of each field.
 """
 struct InstructionMix
     vendor::Symbol
@@ -145,6 +146,7 @@ struct InstructionMix
     memory::MemoryCounts
     accesses::Vector{MemoryAccess}
     line_info::Bool
+    code::String
 end
 
 """
@@ -313,6 +315,7 @@ struct MixBlock
     ir_name::Union{Nothing, String}   # the IR basic-block name the asm printer comments after the label (AMD)
     mem::Vector{_RawAccess}       # the block's memory instructions, in order
     func::String                  # the function of the listing the block is in (entry or an out-of-line callee)
+    code::Vector{String}          # one `_code_line` per instruction (NVIDIA; empty on AMD)
 end
 
 # AtomicExpand's fallback paths for a generic-pointer atomic: never executed for device memory.
@@ -349,7 +352,7 @@ function _parse_amd_isa(text::AbstractString)
         (label === nothing && isempty(opcodes)) && return
         lbl = label === nothing ? "%entry" : label
         last_op = isempty(opcodes) ? "" : opcodes[end]
-        push!(blocks, MixBlock(lbl, opcodes, targets, !(last_op in _AMD_TERMINATORS), note, ir_name, mem, func))
+        push!(blocks, MixBlock(lbl, opcodes, targets, !(last_op in _AMD_TERMINATORS), note, ir_name, mem, func, String[]))
         opcodes = String[]; targets = String[]; note = nothing; ir_name = nothing; mem = _RawAccess[]
         return
     end
@@ -362,7 +365,7 @@ function _parse_amd_isa(text::AbstractString)
             in_metadata = false; continue
         end
         in_metadata && continue
-        m = match(r"^\s*\.amdgcn_target\s+\"[^\"]*-(gfx\w+)\"", line)
+        m = match(r"^\s*\.amdgcn_target\s+\"[^\"]*-(gfx\w+)(?::[^\"]*)?\"", line)    # "…-gfx950:sramecc+" too
         if m !== nothing     # gfx94x, gfx95x, gfx11 and later address scratch with `scratch_*` only
             buffer_scratch = !occursin(r"^gfx(9[45]|1[1-9])", m[1])
             continue
@@ -427,6 +430,17 @@ end
 # quadratically across them, into PCRE's match limit on a large kernel.
 const _SASS_INSTR = r"^\s*/\*([0-9a-f]+)\*/\s+(?:(@!?U?P[0-9T])\s+)?([A-Z][A-Z0-9_.]*)([^;]*)"
 
+# What two printings of one instruction's operands have in common. nvdisasm annotates
+# (`R2.reuse`, `(*"SpillRefill"*)`) and names a branch target by its label; the profiler's
+# source page prints the target's absolute address and no annotation; the two also differ in a
+# separator (`BRX R4 -0xfe60` / `BRX R4, -0xfe60`).
+_sass_operand_key(operands::AbstractString) = replace(operands, r"\(\*\"[^\"]*\"\*\)" => "", ".reuse" => "",
+    r"`\([^)]*\)" => "", r"\b0x[0-9a-f]{9,}\b" => "", r"[\s,]+" => "")
+# One instruction of a listing as `memory_traffic` compares it with a profile: offset (hex; `?`
+# outside the first code section), predicate, opcode, operand key, tab-separated.
+_code_line(offset, pred, op, operands) = string(ismissing(offset) ? "?" : string(offset; base = 16), '\t',
+    something(pred, ""), '\t', op, '\t', _sass_operand_key(operands))
+
 function _parse_sass(text::AbstractString)
     blocks = MixBlock[]
     label = nothing
@@ -438,12 +452,13 @@ function _parse_sass(text::AbstractString)
     in_group = false
     func = ""                  # the function the current block is in
     sections = 0               # `.text.<name>:` labels seen: offsets restart in each code section
+    code = String[]
     function finish!()
         (label === nothing && isempty(opcodes)) && return
         # code after an unconditional terminator without a label: reachable by nothing
         lbl = label === nothing ? "%bb." * string(length(blocks)) : label
-        push!(blocks, MixBlock(lbl, opcodes, targets, fall, nothing, nothing, mem, func))
-        opcodes = String[]; targets = String[]; fall = true; mem = _RawAccess[]
+        push!(blocks, MixBlock(lbl, opcodes, targets, fall, nothing, nothing, mem, func, code))
+        opcodes = String[]; targets = String[]; fall = true; mem = _RawAccess[]; code = String[]
         return
     end
     for raw in eachline(IOBuffer(text))
@@ -468,6 +483,7 @@ function _parse_sass(text::AbstractString)
         m === nothing && continue
         offset, pred, op, operands = (sections > 1 ? missing : parse(Int, m[1]; base = 16)), m[2], m[3], strip(m[4])
         push!(opcodes, op)
+        push!(code, _code_line(offset, pred, op, operands))
         in_group = false
         # `@!PT LDS RZ, [RZ]` is ptxas padding: a never-true predicate, no access
         a = pred in ("@!PT", "@!UPT") ? nothing : _sass_access(op, operands, (!isempty(stack) && stack[1].line == 0) ? SourceFrame[] : stack, offset)
@@ -674,7 +690,11 @@ prints it) or `:nvidia` (SASS as `nvdisasm --print-code` prints it). Fields:
   AMDGPU printer's `.loc` comments), its offset in the code and the function it is in;
   [`memory_sites`](@ref) groups them by source line;
 - `line_info` — whether any memory instruction carries a source stack (a kernel compiled at
-  debug level 0, `julia -g0`, has none).
+  debug level 0, `julia -g0`, has none);
+- `code` — the instruction sequence of an NVIDIA listing, one line per instruction (offset,
+  predicate, opcode and operands without the disassembler's annotations and branch targets):
+  what [`memory_traffic`](@ref) holds a profile against. Its format is not part of the API.
+  Empty on AMD.
 """
 function instruction_mix(text::AbstractString, vendor::Symbol)
     blocks = _parse_machine_code(text, vendor)
@@ -728,7 +748,7 @@ function instruction_mix(text::AbstractString, vendor::Symbol)
     return InstructionMix(vendor, total, _fp64_total(total_counts), total_counts, opcodes,
         unclassified, unclassified_opcodes, total == 0 ? 1.0 : 1 - unclassified / total,
         length(blocks), map(strip_, loops), hot === nothing ? nothing : strip_(hot), confidence, agree,
-        memory, accesses, any(a -> !isempty(a.stack), accesses))
+        memory, accesses, any(a -> !isempty(a.stack), accesses), join((l for b in blocks for l in b.code), '\n'))
 end
 
 # LLVM asm-printer loop annotations vs the CFG loops: every annotated block must lie in the
@@ -748,7 +768,7 @@ function _llvm_loops_agree(blocks::Vector{MixBlock}, loops)
 end
 
 """
-    kernel_instruction_mix(backend, ck::CompiledKernel; target = nothing, dump = nothing) -> KernelInstructionMix
+    kernel_instruction_mix(backend, ck::CompiledKernel; target = nothing, dump = nothing, ir = true) -> KernelInstructionMix
 
 Static instruction mix of a compiled kernel (see [`compiled_kernels`](@ref)): the vendor
 disassembly of the kernel — the AMD ISA text of `code_native`, the SASS of CUDA.jl's bundled
@@ -756,7 +776,10 @@ disassembly of the kernel — the AMD ISA text of `code_native`, the SASS of CUD
 the control-flow graph and the hot loop's counts. All fields of [`instruction_mix`](@ref),
 plus `name`, `signature`, `target` (the ISA the counted code was compiled for: `gfx1100`,
 `sm_120a`, …), `native` (whether that is the current device's ISA, i.e. whether the counted
-code is the code that ran), and `registers` (the VGPR count read from the AMD listing's
+code is the code that ran. CUDA sets it only when no `target` is passed: any explicit target is
+`native = false`, the device's own included, and `sm_90` on an H100, whose own target is
+`sm_90a`, is another target that can give the same instructions. AMD compares the ISA name
+without its feature suffixes), and `registers` (the VGPR count read from the AMD listing's
 metadata, to cross-check the runtime's attribute; `missing` for SASS, where `nvdisasm` prints
 none — `kernel_resources` has the ptxas figure).
 

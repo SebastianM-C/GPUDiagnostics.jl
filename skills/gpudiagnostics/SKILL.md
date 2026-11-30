@@ -31,6 +31,7 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
 | Need per-dispatch hardware counters on AMD or NVIDIA | `hw_counter_command` wraps the process, `hw_counters` parses, `hw_counter_derived` returns per-dispatch columns; `hw_counter_summary` reduces them. Check architecture and measurement denominators. | `hw_counters.md` |
 | "Which kernels of the step hold the time and what limits each" (NVIDIA) | `hw_counter_command(...; section_set = :detailed, profile_from_start = false)` (or `set = :limiter`) with `hw_counter_window(backend) do … end` around steady-state steps; `hw_counter_by_kernel(csv)` → share, throughputs, top stalls, `limiter` per kernel | `hw_counters.md` |
 | A kernel touches local memory / scratch: spills or private arrays, and which lines | `kernel_instruction_mix(backend, ck)`: `.memory` / `.hot_loop.memory` (`local_*` with its tagged `spill_*` subset), `memory_sites(m; hot_loop = true)` per Julia line; `m.ir.allocas` says which array is in memory and why (`:dynamic_index`, `:escapes`). Static: code, not execution; cross-compiles too | `memory_traffic.md` |
+| Which lines generate the memory traffic of a memory-bound kernel, measured (NVIDIA) | `hw_counter_command(...; set = :traffic, profile_from_start = false)` around a window, `hw_counter_source_command` to export, `hw_counter_instructions` to read, `memory_traffic(mix, ics)` to join with the listing; `memory_sites(t; spaces = (:local, :global))` ranks lines by sectors requested (`by`). Executed shares, generic accesses resolved to where they went | `memory_traffic.md` |
 | Need the results in a manifest / table | `diagnostics_dict(x; prefix)` per result; `GPUTelemetry` is a Tables.jl table | `report.md` |
 
 ## Rules an agent gets wrong without being told
@@ -54,9 +55,21 @@ KernelAbstractions `Backend`; load CUDA.jl or AMDGPU.jl for the vendor methods.
   `exception_helper_spill_*_bytes` cover the functions that were not inlined, and the three add up to
   the mix's tagged bytes for the same compilation. Zero `spill_*` with non-zero ptxas spill bytes
   suggests the listing has no tags (the two come from separate compilations). When an alloca `escapes` to a device
-  function, that function reads it through `generic_*` accesses, which the `local_*` counts leave
-  out (`spaces = (:local, :generic)` lists them, without saying which go to that array);
+  function, that function reads it through `generic_*` accesses on NVIDIA, which the `local_*` counts leave out
+  (`spaces = (:local, :generic)` lists them, without saying which go to that array); in the one gfx950 listing
+  checked the callee reads with a `scratch_load`, which is in `local_load`;
   `functions = !is_exception_helper` drops the exception path's code. A static share is not an executed share.
+- **The measured join checks the code, not the name.** `memory_traffic(mix, ics)` refuses a profile whose
+  instructions differ from the listing (predicate and opcode at every offset, operands on memory
+  instructions: another specialization, target or package version) and says why; pass the whole collection
+  (one entry per launch, the default of `hw_counter_instructions`) and it joins each launch of the matching
+  kernel and sums them (an entry that already sums several launches, from `combine = true`, is refused). Counts are per warp (`executed`) or per
+  predicated-on thread (`thread_executed`, `bytes`); an instruction whose predicate no thread took in a
+  launch is in no class there (`accessed`). Sectors are what the accesses address, not what reached L2 or
+  DRAM: they rank demand, `:l2` (hit rate) and `:limiter` (throughputs) say whether it limits. A sample is
+  where the program counter was, with no stall reason, and the line table of a function that was not
+  inlined can be wrong: trust `function_name` there. Durations of this collection are the profiler's
+  measurement under replay, not a benchmark.
 - **`compute_util` is per-vendor.** NVML = fraction of time any kernel was resident; amdgpu = closer to
   SM busy. Compare within a vendor only. `thread_fill_occupancy` is a static upper bound.
 - **Read busy medians.** `<col>_busy_mean` / `_busy_median` (rows with `compute_util ≥ 0.5`), not window

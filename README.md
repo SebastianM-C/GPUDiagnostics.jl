@@ -21,6 +21,7 @@ Not registered yet: `pkg> add https://github.com/SebastianM-C/GPUDiagnostics.jl`
 | What does a launch cost; what is this host, really? | `measure_launch_overhead`, `host_snapshot` (threads vs cgroup quota, driver / runtime versions) | [probes](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/peaks_probes/) |
 | Registers, spills, shared memory, theoretical occupancy of the kernels that actually ran? | `compiled_kernels`, `kernel_resources` → `KernelResources` | [resource report](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/resources_mix/) |
 | Is the kernel's local memory / scratch spills or private arrays, and from which source lines? | `kernel_instruction_mix(...).memory` (spill-tagged subset of the local accesses), `memory_sites`, `kernel_ir_mix(...).allocas` | [memory traffic](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/memory_traffic/) |
+| Which lines generate a kernel's memory traffic, measured (NVIDIA)? | `hw_counter_command(...; set = :traffic)`, `hw_counter_instructions`, `memory_traffic(mix, ics)`, `memory_sites(traffic)` | [memory traffic](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/memory_traffic/) |
 | What instructions is the kernel made of — here, or on a GPU I have not rented yet? | `kernel_instruction_mix` (AMD ISA / NVIDIA SASS by class, per loop; `target = "gfx942"` cross-compiles), `kernel_ir_mix`, `fp64_issue_floor` | [instruction mix](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/resources_mix/) |
 | Hardware counters per dispatch on AMD or NVIDIA? | `hw_counter_command`, `hw_counters`, `hw_counter_derived` (rocprofv3 / Nsight Compute) | [hardware counters](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/hw_counters/) |
 | How do I store or read all of that? | `diagnostics_dict(x; prefix)` (flat TOML-safe dicts, stable keys), `show`, Tables.jl on `GPUTelemetry` | [report layer](https://SebastianM-C.github.io/GPUDiagnostics.jl/dev/report/) |
@@ -76,19 +77,22 @@ GPUDIAGNOSTICS_GPU=rocm …
 ```
 
 Hardware the package has been exercised on (hand-run suite, or the probe / sampler / counter paths
-through a production campaign), as of v0.4.2:
+through a production campaign). The rows date from v0.4.2; what ran again while v0.8.0 was developed
+is marked as such:
 
 | card | architecture | what ran |
 |---|---|---|
-| NVIDIA A100 PCIe 40 GB | sm_80 | hardware suite; swept peak probe (99 % of spec); sampler without GPM (Ampere) |
+| NVIDIA A100 PCIe 40 GB | sm_80 | hardware suite; swept peak probe (99 % of spec); sampler without GPM (Ampere). v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.3.1) |
 | NVIDIA H100 PCIe | sm_90 | hardware suite (also with the A100 in one process); probe, sampler, GPM |
+| NVIDIA H100 NVL | sm_90 | v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.1.0); measured memory traffic of every kernel of a particle-in-cell step |
 | NVIDIA H100 SXM | sm_90 | probe, sampler, GPM; Nsight Compute counter presets (`fp64`, `issue`, `occupancy`, `memory`, `l2`) |
 | NVIDIA H200 SXM | sm_90 | probe, sampler, GPM |
 | NVIDIA B200 | sm_100 | probe, sampler, GPM |
 | NVIDIA B300 (Blackwell Ultra) | sm_103 | hardware suite; probe (1.20 TFLOP/s FP64, the datasheet figure); all ncu presets (ncu ≥ 2025.3) |
 | NVIDIA RTX 5090 | sm_120 | hardware suite; probe; all ncu presets |
-| NVIDIA RTX 4080 SUPER | sm_89 | hardware suite; probe |
+| NVIDIA RTX 4080 SUPER | sm_89 | hardware suite; probe. v0.8.0: hardware suite without its measured part (no Nsight Compute on that machine) |
 | AMD Instinct MI300X | gfx942 | rocprofv3 presets (`fp64`, `memory`, `issue`, `occupancy`, `l2`); `gpu_metrics` v1.6 / v1.9 decode and residencies; probe under the power cap |
+| AMD Instinct MI350X | gfx950 | v0.8.0: hardware suite (static views, a two-counter collection); by hand, outside the suite: the five rocprofv3 presets collect (`amd_active_clock_GHz` reads too high there), scratch and spill cross-checks of the static memory view |
 | AMD Radeon Pro W7900 | gfx1100 | hardware suite; `issue` and `occupancy` presets (the part has no FP64 / TA / TCP / TCC counters) |
 
 Two caveats that came out of that coverage: NVML GPM's FP64 utilization does not see the FP64 path on

@@ -20,7 +20,8 @@ const GPUDIAGNOSTICS_SCHEMA = 2
     diagnostics_dict(x; prefix = "") -> Dict{String, Any}
 
 Flat, TOML-safe dictionary of a result — `KernelResources`, `KernelInstructionMix` /
-`InstructionMix`, `IRMix`, `FP64IssueFloor`, `PeakProbe`, `LaunchTimer`, `GPUTelemetry`, `HWCounters` —
+`InstructionMix`, `IRMix`, `MemoryTraffic`, `FP64IssueFloor`, `PeakProbe`, `LaunchTimer`, `GPUTelemetry`,
+`HWCounters` —
 with every key prefixed by `prefix` (the convention used by the first consumer: `kernel_`,
 `kernel_mix_`, `kernel_ir_`, `sampler_`, `hw_`), ready to `merge!` into a run manifest.
 Values are `Int`, `Float64`, `Bool`, `String` or vectors of those; `Symbol`s become strings;
@@ -89,6 +90,28 @@ function diagnostics_dict(m::InstructionMix; prefix::AbstractString = "")
             _put!(d, prefix, "hot_loop_mem_" * String(c), h.memory[c])
         end
     end
+    return d
+end
+# ---- measured memory traffic
+# The measured counterpart of the mix's `mem_*` keys: executions per class, and the sectors the
+# accesses addressed per address space. A sector total is written only when it is one: every
+# labelled access was classified (`unclassified` is 0, so no sector-carrying instruction is outside
+# `accesses`), and every access that went to that space, or to a space the profile does not
+# resolve, has the value. A kernel without such an access then has 0.
+function diagnostics_dict(t::MemoryTraffic; prefix::AbstractString = "")
+    d = _newdict()
+    _put!(d, prefix, :traffic_kernel, t.kernel)
+    for k in (:launches, :executed, :samples, :unclassified, :line_info)
+        _put!(d, prefix, "traffic_" * String(k), getfield(t, k))
+    end
+    for c in TRAFFIC_CLASSES
+        _put!(d, prefix, "traffic_" * String(c), t.memory[c])
+    end
+    total(f, space) = !isequal(t.unclassified, 0) || any(m -> m.accessed > 0 && m.space in (space, :generic) && ismissing(f(m)), t.accesses) ?
+        missing : sum(skipmissing(f(m) for m in t.accesses); init = 0)
+    _put!(d, prefix, :traffic_sectors_global, total(m -> m.sectors, :global))
+    _put!(d, prefix, :traffic_sectors_global_ideal, total(m -> m.sectors_ideal, :global))
+    _put!(d, prefix, :traffic_sectors_local, total(m -> m.local_sectors, :local))
     return d
 end
 function diagnostics_dict(m::KernelInstructionMix; prefix::AbstractString = "")

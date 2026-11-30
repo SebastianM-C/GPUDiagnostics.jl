@@ -242,6 +242,7 @@ tool is not found; `GPUDIAGNOSTICS_COUNTER_TOOL` points at one outside `PATH` an
 | `:l2` | TCC hits / misses, fabric and HBM reads → does the working set live in L2 or HBM | L2 sector hit rate → `nvidia_l2_sector_hit_rate` |
 | `:stalls` | — (no per-reason counters; `:occupancy` splits waiting on data from waiting on the arbiter) | cycles per issued instruction spent in each warp stall reason → `nvidia_stall_<reason>` |
 | `:limiter` | — | speed of light (SM, memory, DRAM throughput as fractions of peak), achieved and theoretical occupancy, and the stalls → `hw_counter_limiter` |
+| `:traffic` | — | per instruction: executed count, run-time address space, sectors addressed against ideal, local sectors, samples; and the kernel-level spill, local and global counters their sums are held against → `hw_counter_instructions`, [`memory_traffic`](@ref) |
 
 Each `CounterSet.notes` carries the long form: what the counters are (per-wave, per-thread,
 event counts, quad-cycles), the derived keys, the validation and the trap specific to that
@@ -249,7 +250,7 @@ preset. Print `COUNTER_SETS[:amd][:memory].notes` before interpreting a collecti
 
 `COUNTER_SETS[vendor][intent]` is a `CounterSet` with native metrics, validation context,
 known pass count (or `missing`), and notes. Intents are `:issue`, `:occupancy`, `:memory`,
-`:fp64`, and `:l2` on both vendors, plus `:stalls` and `:limiter` on NVIDIA. Use
+`:fp64`, and `:l2` on both vendors, plus `:stalls`, `:limiter` and `:traffic` on NVIDIA. Use
 `metrics = ["native_metric", ...]` for a custom collection.
 AMD presets fit one pass on gfx942 with rocprofv3 1.1.0 / ROCm 7.2.4; parser and derived
 quantity tests use saved MI300X captures. Passing a GPU execution test does not validate
@@ -458,7 +459,8 @@ family or from `device_overrides`: `"sq_cycle_unit"` (4 on CDNA, 1 on RDNA) and 
 (shader engines on CDNA, WGPs on RDNA). Fixture-validated on gfx942; the RDNA entries follow AMD's
 `counter_defs.yaml` and a W7900 collection. Use actual known device properties for overrides.
 
-Binary `.ncu-rep` input requires an explicit export using the system tool:
+Binary report input (`<name>.ncu-rep`, or `<name>.ncu-repz` from Nsight Compute 2026.3.1) requires an
+explicit export using the system tool; pass the file the collection wrote:
 
 ```julia
 run(hw_counter_export_command("cell.ncu-rep"; output = "cell_ncu.csv"))
