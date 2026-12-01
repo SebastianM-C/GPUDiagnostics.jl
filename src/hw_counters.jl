@@ -89,6 +89,12 @@ end
 # 0.9's constructor
 HWCounterAvailability(tool, executable, available, permitted) =
     HWCounterAvailability(tool, executable, available, permitted, String[], "")
+# By content, as before `searched` (a Vector) was a field: two discoveries that found the same are equal (`missing`
+# fields equal, as the default comparison of the 0.9 struct had them).
+const _AVAILABILITY_FIELDS = fieldnames(HWCounterAvailability)
+Base.:(==)(a::HWCounterAvailability, b::HWCounterAvailability) = isequal(a, b)
+Base.isequal(a::HWCounterAvailability, b::HWCounterAvailability) = all(f -> isequal(getfield(a, f), getfield(b, f)), _AVAILABILITY_FIELDS)
+Base.hash(a::HWCounterAvailability, h::UInt) = foldr((f, acc) -> hash(getfield(a, f), acc), _AVAILABILITY_FIELDS; init = hash(:HWCounterAvailability, h))
 
 _counter_vendor(v::Symbol) = v in (:amd, :nvidia) ? v : throw(ArgumentError("unknown counter vendor :$v"))
 
@@ -178,14 +184,23 @@ collector with `permitted` and `detail` set:
   which it writes to its log file, not to the terminal; containers on rented GPUs often
   refuse);
 - `missing` — neither: no tool found, the backend has no collector, or the run failed for
-  another reason (the package is not in the active project, no GPU); `detail` holds the
-  tool's or the child's last messages.
+  another reason (the package is not in the active project, no GPU, the collector could not
+  start); `detail` holds the tool's or the child's last messages.
+
+On AMD the result is `true` or `missing`, never `false`: no rocprofv3 message that means a
+refusal of counter access is known (on an MI300X VM, without access to `/dev/kfd` the GPU
+runtime itself does not start, which is `missing` here).
 
 It takes as long as starting Julia, loading the package and compiling one kernel under the
-profiler, tens of seconds; run it before a long job, not inside one. The answer is for this
-process's user and this device: another device or user can be allowed or refused otherwise.
+profiler, from about 8 s (MI300X) to tens of seconds; run it before a long job, not inside
+one. The answer is for this process's user and the child's default device (the first one
+visible to it, as `CUDA_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES` select): another device or
+user can be allowed or refused otherwise. `dir` and `name` are the check's own and cannot be
+passed.
 """
 function hw_counter_permission(b::Backend; executable = nothing, timeout_s::Union{Nothing, Real} = 600, kwargs...)
+    bad = intersect(keys(kwargs), (:dir, :name))
+    isempty(bad) || throw(ArgumentError("hw_counter_permission: $(join(bad, " and ")) are chosen by the check, not passed"))
     st = hw_counter_status(b; executable)
     result(permitted, detail) = HWCounterAvailability(st.tool, st.executable, st.available, permitted, st.searched, detail)
     supports(b, :hw_counters) || return result(missing, "$(nameof(typeof(b))) has no counter collector")
@@ -197,7 +212,12 @@ function hw_counter_permission(b::Backend; executable = nothing, timeout_s::Unio
     return mktempdir() do dir
         cmd = hw_counter_command(b, child; dir, name = "permission", executable = st.executable, timeout_s, kwargs...)
         out = IOBuffer()
-        proc = run(pipeline(ignorestatus(cmd); stdout = out, stderr = out))
+        proc = try
+            run(pipeline(ignorestatus(cmd); stdout = out, stderr = out))
+        catch e
+            e isa Base.IOError || rethrow()       # the command could not start (no `timeout`, an executable gone)
+            return result(missing, "the collection could not start: " * sprint(showerror, e))
+        end
         text = String(take!(out))
         logs = join((read(f, String) for f in readdir(dir; join = true) if endswith(f, ".csv")), "\n")
         if occursin("ERR_NVGPUCTRPERM", text) || occursin("ERR_NVGPUCTRPERM", logs)
@@ -666,6 +686,7 @@ function _unreported_metrics(collector::HWCounterCollector, provenance, dispatch
     return [m for m in _preset_metrics(vendor, presets) if !(m in skip) && !any(reported, (m, get(spell, m, String[])...))]
 end
 function _warn_unreported(collector, file, provenance, dispatches, rows)
+    isempty(dispatches) && return      # nothing was profiled: the reader says so, not that metrics are missing
     missed = _unreported_metrics(collector, provenance, dispatches, rows)
     isempty(missed) && return
     tool = _counter_tool(collector)

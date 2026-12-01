@@ -857,7 +857,10 @@ end
         g = kernel_times_by_kernel(t)
         @test [(r.group, r.kernels, r.rows, r.launches) for r in g] == [("a", ["gpu_a"], [1], 3), ("gemm", ["gemm"], [3, 4], 3), ("b", ["gpu_b"], [2], 1)]
         @test g[2].total_s ≈ 3.0e-3 && g[2].share ≈ 0.15 && g[2].min_s ≈ 1.0e-3 && g[2].max_s ≈ 1.0e-3 && g[1].max_s ≈ 4.0e-3
-        @test [r.group for r in kernel_times_by_kernel(t; group = n -> "all")] == ["all"] && only(kernel_times_by_kernel(t; group = n -> "all")).launches == 7
+        @test [r.group for r in kernel_times_by_kernel(t; group = (n, s) -> "all")] == ["all"] && only(kernel_times_by_kernel(t; group = (n, s) -> "all")).launches == 7
+        @test [r.group for r in kernel_times_by_kernel(t; group = (n, s) -> n)] == ["gpu_a", "gemm", "gpu_b"]
+        # every group function is called with the name and the signature, also a Base function with both methods
+        @test [r.group for r in kernel_times_by_kernel(t; group = (n, s) -> s)] == ["sig_a", "", "sig_b"]
         @test [r.group for r in kernel_times_by_kernel(t; group = kernel_name_stem)] == ["a", "gemm", "b"]
         sig(f) = "Tuple{KernelAbstractions.CompilerMetadata{A, B}, typeof(Mod.$f), Val{1}}"
         kr1 = CompiledKernel("gpu_rev", sig("gpu_push!"), nothing, :rev_push, launches_a, rec)

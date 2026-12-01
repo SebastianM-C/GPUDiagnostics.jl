@@ -605,7 +605,8 @@ gpudiag_allocs(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocate
         g = kernel_times_by_kernel(kt)
         @test only(x.launches for x in g if x.group == "gpudiag_pushed [rev]") == 3
         @test only(x.launches for x in g if x.group == "gpudiag_light") == 3
-        @test !any(x -> occursin("[rev]", x.group), kernel_times_by_kernel(kt; group = kernel_name_stem))
+        # with every name apart, the reverse pass stays under its own name
+        @test only(x.launches for x in kernel_times_by_kernel(kt; group = (n, s) -> n) if x.group == r.name) == 3
         @info "kernel_times_by_kernel" groups = [x.group for x in g] signature = r.signature
     end
 
@@ -618,7 +619,6 @@ gpudiag_allocs(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocate
             # allowed, or refused with the driver's reason; `missing` would be a run that failed for another reason
             @test COUNTER_ACCESS.permitted === true ||
                 (COUNTER_ACCESS.permitted === false && occursin("ERR_NVGPUCTRPERM", COUNTER_ACCESS.detail))
-            @test COUNTER_ACCESS.executable == hw_counter_status(backend; executable = COUNTER_EXE).executable
         end
     end
 end

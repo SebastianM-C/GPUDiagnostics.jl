@@ -302,6 +302,11 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test st.searched == ["gpudiag_no_such_profiler"] && st.detail == ""
         # 0.9's constructor
         @test HWCounterAvailability(:ncu, missing, false, missing).searched == String[]
+        # compared by content, `missing` fields included, as the 0.9 struct was
+        st2 = hw_counter_status(NsightCompute(); executable = "gpudiag_no_such_profiler")
+        @test st == st2 && isequal(st, st2) && hash(st) == hash(st2) && length(Set([st, st2])) == 1
+        @test st != hw_counter_status(NsightCompute(); executable = "gpudiag_other_profiler")
+        @test_throws "chosen by the check" hw_counter_permission(CounterTestBackend{NsightCompute}(); dir = "x")
         # without an executable: PATH, the CUDA toolkit, then the standalone installs, newest first
         mktempdir() do d
             for v in ("2025.4.1", "2026.3.1", "2025.10.0", "notes")
@@ -311,8 +316,10 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
                 GPUDiagnostics._executable_candidates(NsightCompute())
             end
             @test cs[1:3] == ["ncu", joinpath(d, "cuda", "bin", "ncu"), "/usr/local/cuda/bin/ncu"]
+            mkpath(joinpath(d, "2024.1.1.0"))
             vs = GPUDiagnostics._ncu_versions(d)
-            @test vs == [joinpath(d, v, "ncu") for v in ("2026.3.1", "2025.10.0", "2025.4.1")]
+            @test vs == [joinpath(d, v, "ncu") for v in ("2026.3.1", "2025.10.0", "2025.4.1", "2024.1.1.0")]
+            @test GPUDiagnostics._ncu_versions(joinpath(d, "absent")) == String[]
             # one found off PATH is what the status reports and the command runs
             exe = joinpath(d, "cuda", "bin", "ncu")
             mkpath(dirname(exe)); write(exe, "#!/bin/sh\n"); chmod(exe, 0o755)
@@ -617,6 +624,12 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test kernel_group("#gpu_rev", "Tuple{CompilerMetadata{A}, typeof(Mod.var\"#gpu_push_kernel!\"), Int}") == "push_kernel [rev]"
         @test kernel_group("rev_active(CompilerMetadata<A>, gpu_push_kernel_, Val<1>)") == "rev_active"
         @test kernel_group("rev_active(CompilerMetadata<A>, gpu_push_kernel_, Val<1>)"; wrappers = (KA_ENZYME_KERNELS..., "rev_active" => "rev")) == "push_kernel [rev]"
+        # an ordinary kernel called `rev` or `fwd`: its second argument is not a function, so it keeps its stem
+        @test kernel_group("#gpu_rev!", "Tuple{CompilerMetadata{A}, CuDeviceVector{Float32, 1}, Int64}") == "rev"
+        @test kernel_group("gpu_fwd(CompilerMetadata<A>, CuDeviceArray<float, 1, 1>)") == "fwd"
+        @test kernel_group("gpu_fwd_(CompilerMetadata<A>, float *, int)") == "fwd"
+        @test kernel_group("gpu_rev(CompilerMetadata<A>, 3)") == "rev"
+        @test kernel_name_stem("gpu_rev(x)", "Tuple{Int}") == "rev"          # the signature is ignored
         @test GPUDiagnostics._second_parameter("f(a<b, c>, g(h, i), j)", '(', ')') == " g(h, i)"
         @test GPUDiagnostics._second_parameter("Tuple{A{B, C}}", '{', '}') === nothing
         @test kernel_name_stem("void apply_operator<(int)3>(float*)") == "void apply_operator<(int)3>"   # not an operator

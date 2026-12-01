@@ -20,10 +20,17 @@ function _executable_candidates(::NsightCompute)
     append!(out, _ncu_versions("/opt/nvidia/nsight-compute"))
     return unique!(out)
 end
-# The `ncu` of each `<root>/<version>/`, newest version first.
+# The `ncu` of each `<root>/<version>/` (`2026.3.1`, also four parts, `2024.1.1.0`), newest version first; none
+# when the directory cannot be read. Windows installs (`Program Files`) are not searched: pass `executable` there.
 function _ncu_versions(root)
-    isdir(root) || return String[]
-    vs = [(v, d) for (v, d) in ((tryparse(VersionNumber, d), d) for d in readdir(root)) if v !== nothing]
+    names = try
+        isdir(root) ? readdir(root) : String[]
+    catch e
+        e isa Base.IOError || rethrow()
+        String[]
+    end
+    version(d) = (p = tryparse.(Int, split(d, '.')); all(!isnothing, p) && length(p) >= 2 ? Tuple(p) : nothing)
+    vs = [(v, d) for (v, d) in ((version(d), d) for d in names) if v !== nothing]
     return [joinpath(root, d, "ncu") for (_, d) in sort!(vs; by = first, rev = true)]
 end
 _collector_keywords(::NsightCompute) = (:launch_skip, :launch_count, :clock_control, :cache_control, :replay_mode,

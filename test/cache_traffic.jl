@@ -298,6 +298,10 @@ remeasure(m; space = m.space, sectors = m.sectors, local_sectors = m.local_secto
             @test_logs (:warn, msg) match_mode = :any hw_counters(none; provenance = prov, kernel = "cache_stream")
             c = cache_traffic(only(h for h in hs if kernel_name_stem(h.kernel) == "cache_stream"))
             @test ismissing(c.dram_read_bytes) && ismissing(c.dram_write_bytes)
+            # nothing profiled: the reader's error, not a warning that every metric is missing
+            empty = joinpath(dir, "empty_ncu.csv")
+            write(empty, join(readlines(cfx("probe_raw_sm90.csv"))[1:2], "\n") * "\n")
+            @test_logs (@test_throws ArgumentError hw_counter_kernels(empty; provenance = prov))
             # without a preset in the provenance the reader does not know what was asked for
             @test_logs hw_counter_kernels(none)
             @test_logs hw_counter_kernels(none; provenance = Dict("counter_set" => "custom"))
