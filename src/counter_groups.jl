@@ -19,6 +19,79 @@ function kernel_name_stem(name::AbstractString)
     return isempty(s) ? String(name) : String(s)
 end
 
+"""    KA_ENZYME_KERNELS
+
+The kernels KernelAbstractions' Enzyme extension compiles to differentiate a kernel, by the stem
+of their name, with the tag [`kernel_group`](@ref) gives them: `"aug_fwd" => "aug"` (the
+augmented forward pass, which records the tape), `"fwd" => "fwd"` (forward mode) and
+`"rev" => "rev"` (the reverse pass). Each takes the kernel it differentiates as its second
+argument."""
+const KA_ENZYME_KERNELS = ("aug_fwd" => "aug", "fwd" => "fwd", "rev" => "rev")
+
+"""    kernel_group(name, signature = ""; wrappers = KA_ENZYME_KERNELS) -> String
+
+The group of a kernel for [`hw_counter_by_kernel`](@ref) and [`kernel_times_by_kernel`](@ref):
+[`kernel_name_stem`](@ref) without a leading `#` or a trailing `!`, so that the Julia name of a
+kernel (`#gpu_push_kernel!`, as [`kernel_times`](@ref) rows have it) and the profiler's
+(`gpu_push_kernel_(…)`) give one group, except for the
+kernels that differentiate another kernel. Those
+are named after the kernel they differentiate, with a tag: `"push_kernel [rev]"` for the
+reverse pass of `push_kernel!`, where the stem is `"rev"` for every kernel's reverse pass.
+
+`wrappers` lists the stems of such kernels and their tags, as pairs (the default is
+[`KA_ENZYME_KERNELS`](@ref)); a wrapper takes the differentiated kernel as its second
+argument. The kernel is read from `signature` when it is given (the argument-type tuple of a
+[`CompiledKernel`](@ref) or a [`kernel_times`](@ref) row, `Tuple{…, typeof(Mod.gpu_push_kernel!), …}`),
+else from the second parameter of `name` (Nsight Compute's demangled name,
+`rev(CompilerMetadata<…>, gpu_push_kernel_, …)`), and reduced to its stem, so both spellings
+give one group. When neither holds a kernel there, the stem is returned. An Enzyme rule of
+your own that names its kernels otherwise is covered by adding them:
+`group = (n, s = "") -> kernel_group(n, s; wrappers = (KA_ENZYME_KERNELS..., "rev_active" => "rev"))`
+(the second argument carries the signature where [`kernel_times_by_kernel`](@ref) has one).
+"""
+function kernel_group(name::AbstractString, signature::AbstractString = ""; wrappers = KA_ENZYME_KERNELS)
+    stem = _julia_stem(name)
+    for (w, tag) in wrappers
+        w == stem || continue
+        f = isempty(signature) ? _second_parameter(name, '(', ')') : _second_parameter(signature, '{', '}')
+        f === nothing && return stem
+        f = strip(f)
+        m = match(r"^typeof\((.+)\)$", f)
+        f = m === nothing ? f : last(split(m.captures[1], '.'))      # `typeof(Mod.gpu_push_kernel!)`
+        f = _julia_stem(replace(f, r"^var\"(.*)\"$" => s"\1"))
+        return isempty(f) ? stem : string(f, " [", tag, "]")
+    end
+    return stem
+end
+
+# A stem that is one spelling for the Julia name of a kernel (`#gpu_push_kernel!`, as KernelAbstractions' kernels
+# are recorded, or `var"#gpu_push_kernel!"`) and the profiler's (`gpu_push_kernel_(…)`).
+_julia_stem(name) = String(chopsuffix(kernel_name_stem(lstrip(strip(name), '#')), "!"))
+
+# The second of the comma-separated parameters inside the first `open … close` of `s`, at the
+# outermost level of every bracket kind; `nothing` when there is no such parameter. A C++
+# `operator<` in a parameter would unbalance the count; kernel arguments do not have one.
+function _second_parameter(s::AbstractString, open::Char, close::Char)
+    i = findfirst(==(open), s)
+    i === nothing && return nothing
+    depth, k, start = 0, 0, nextind(s, i)
+    for j in start:lastindex(s)
+        isvalid(s, j) || continue
+        c = s[j]
+        if depth == 0 && (c == ',' || c == close)
+            k += 1
+            k == 2 && return SubString(s, start, prevind(s, j))
+            c == close && return nothing
+            start = nextind(s, j)
+        elseif c in "<({["
+            depth += 1
+        elseif c in ">)}]"
+            depth -= 1
+        end
+    end
+    return nothing
+end
+
 # The name up to its parameter list: the first `(` outside template arguments that is not part of
 # the name itself (an anonymous namespace, a C++ operator).
 const _NAME_TOKENS = ("(anonymous namespace)", "operator()", "operator<<", "operator<")   # a `>` outside template arguments is skipped anyway

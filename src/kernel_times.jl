@@ -187,3 +187,47 @@ Tables.istable(::Type{KernelTimes}) = true
 Tables.rowaccess(::Type{KernelTimes}) = true
 Tables.rows(t::KernelTimes) = t.rows
 Tables.schema(::KernelTimes) = Tables.Schema(fieldnames(_KernelTimeRow), fieldtypes(_KernelTimeRow))
+
+"""
+    kernel_times_by_kernel(t::KernelTimes; group = kernel_group) -> Vector{NamedTuple}
+
+The rows of a [`KernelTimes`](@ref) summed per group, the twin of [`hw_counter_by_kernel`](@ref)
+for device time: one row per group, largest `total_s` first, with
+
+- `group` — the group's name;
+- `kernels` — the distinct names of the rows it holds; `rows` — their indices in `t.rows`;
+- `launches`, `total_s` — summed over its rows, on every device;
+- `share` — `total_s / t.wall_s`, as the rows' shares (they can sum to more than 1 when kernels
+  overlap);
+- `min_s`, `max_s` — the shortest and longest launch of the group. A median of the group's
+  launches is not here: the rows keep their own medians, not their launches.
+
+`group` is called as `group(name, signature)` when it has a two-argument method, else as
+`group(name)`. The default [`kernel_group`](@ref) uses the signature to name a reverse or
+augmented-forward kernel of KernelAbstractions' Enzyme extension after the kernel it
+differentiates, and is [`kernel_name_stem`](@ref) for every other kernel, which merges one
+Julia kernel's compilations for different argument types. Pass `group = kernel_name_stem` for
+the stems alone, `group = identity` to keep every name apart. Rows of launches no entry holds
+have an empty signature and are grouped by their name. A table whose launches were not
+recorded gives no rows.
+"""
+function kernel_times_by_kernel(t::KernelTimes; group = kernel_group)
+    groups = Dict{String, Vector{Int}}()
+    order = String[]
+    for (i, r) in enumerate(t.rows)
+        g = String(applicable(group, r.name, r.signature) ? group(r.name, r.signature) : group(r.name))
+        haskey(groups, g) || push!(order, g)
+        push!(get!(() -> Int[], groups, g), i)
+    end
+    NT = @NamedTuple{group::String, kernels::Vector{String}, rows::Vector{Int}, launches::Int, total_s::Float64,
+        share::Float64, min_s::Float64, max_s::Float64}
+    out = NT[]
+    for g in order
+        rs = t.rows[groups[g]]
+        total = sum(r -> r.total_s, rs)
+        push!(out, NT((g, unique!([r.name for r in rs]), groups[g], sum(r -> r.launches, rs), total,
+            t.wall_s > 0 ? total / t.wall_s : 0.0, minimum(r -> r.min_s, rs), maximum(r -> r.max_s, rs))))
+    end
+    sort!(out; by = r -> r.total_s, rev = true)
+    return out
+end

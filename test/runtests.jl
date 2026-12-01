@@ -853,6 +853,20 @@ end
         @test count(r -> r.name == "gpu_a", t2.rows) == 2 && Set(r.entry for r in t2.rows if r.matched) == Set([1, 2])
         # two entries holding one kernel object are one entry
         @test count(r -> r.matched, kernel_times([ka, CompiledKernel("gpu_a_again", "sig", nothing, :kernel_a, launches_a, rec)]).rows) == 1
+        # per group: the stems by default; the reverse pass of a kernel under the kernel's name
+        g = kernel_times_by_kernel(t)
+        @test [(r.group, r.kernels, r.rows, r.launches) for r in g] == [("a", ["gpu_a"], [1], 3), ("gemm", ["gemm"], [3, 4], 3), ("b", ["gpu_b"], [2], 1)]
+        @test g[2].total_s ≈ 3.0e-3 && g[2].share ≈ 0.15 && g[2].min_s ≈ 1.0e-3 && g[2].max_s ≈ 1.0e-3 && g[1].max_s ≈ 4.0e-3
+        @test [r.group for r in kernel_times_by_kernel(t; group = n -> "all")] == ["all"] && only(kernel_times_by_kernel(t; group = n -> "all")).launches == 7
+        @test [r.group for r in kernel_times_by_kernel(t; group = kernel_name_stem)] == ["a", "gemm", "b"]
+        sig(f) = "Tuple{KernelAbstractions.CompilerMetadata{A, B}, typeof(Mod.$f), Val{1}}"
+        kr1 = CompiledKernel("gpu_rev", sig("gpu_push!"), nothing, :rev_push, launches_a, rec)
+        kr2 = CompiledKernel("gpu_rev", sig("gpu_sort!"), nothing, :rev_sort, launches_b, rec)
+        kr3 = CompiledKernel("gpu_rev", sig("gpu_push!"), nothing, :rev_push_f32, launches_b, rec)   # another specialization
+        gr = kernel_times_by_kernel(kernel_times([kr1, kr2, kr3]))
+        @test [(r.group, r.rows, r.launches) for r in gr if !startswith(r.group, "gemm")] == [("push [rev]", [1, 3], 4), ("sort [rev]", [2], 1)]
+        @test only(r.kernels for r in gr if r.group == "push [rev]") == ["gpu_rev"]
+        @test [r.group for r in kernel_times_by_kernel(kernel_times([kr1, kr2]); group = kernel_name_stem)] == ["rev", "gemm"]
         txt = sprint(show, MIME"text/plain"(), t)
         @test occursin("can sum to more than 1", txt) && occursin("shared", txt) && occursin("clocks the device held", txt)
         @test occursin("process-wide", txt)

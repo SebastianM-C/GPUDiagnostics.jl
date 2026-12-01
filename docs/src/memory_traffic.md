@@ -537,6 +537,15 @@ equalled the `:memory` preset's `dram__bytes.sum` in all 61 launches compared on
 (collections of the probe kernels with both counters; not in the repository; the fixture does not
 have `dram__bytes.sum`). Neither is the launch's own traffic in a simple way.
 
+The RTX 50 series (gb202 to gb207) names the two counters `dram__bytes_op_read` and
+`dram__bytes_op_write` (`ncu --query-metrics --chip`, Nsight Compute 2026.3.1). Nsight Compute
+leaves a metric the chip does not have out of the export without a message, so a `:caches`
+collection that asked for the first names alone had no DRAM bytes on those cards, and
+`cache_traffic` reported them as `missing` without saying why. The command asks for both names
+and `cache_traffic` reads the one that is there; the readers warn of a preset metric that no
+launch has (Nsight Compute 2026.3.1 on an RTX 5090: 67.3 MB read and 13.5 MB written for a kernel
+that reads and writes 64 MiB).
+
 **Reads can exceed the sectors L2 was asked for.** A kernel reading one `Float32` every *s* bytes
 asks for one sector per thread. DRAM bytes read divided by 32 B times the sectors L2 received
 from L1 (1.00: one 32-byte sector read from DRAM per sector requested), from empty caches

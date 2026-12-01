@@ -14,6 +14,7 @@ const GD = GPUDiagnostics
 GD.backend_counter_collector(::CUDABackend) = NsightCompute()
 # The profiling range of `ncu --profile-from-start off`; both calls are no-ops without a profiler.
 # `device_synchronize` waits for every stream of the context, not only the calling task's.
+GD._backend_package(::CUDABackend) = :CUDA   # CUDABackend lives in CUDACore, which a project with CUDA cannot `using`
 GD.backend_counter_window_start(::CUDABackend) = (CUDA.device_synchronize(); CUDA.CUDACore.cuProfilerStart(); nothing)
 function GD.backend_counter_window_stop(::CUDABackend)
     try

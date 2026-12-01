@@ -12,6 +12,7 @@ import GPUCompiler
 import LLVM
 
 const GD = GPUDiagnostics
+GD._backend_package(::ROCBackend) = :AMDGPU
 GD.backend_counter_collector(::ROCBackend) = RocprofV3(_loaded_rocprofv3())
 
 # The rocprofv3 shipped with the HIP runtime AMDGPU loaded (`<rocm>/lib/libamdhip64.so` →

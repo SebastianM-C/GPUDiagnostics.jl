@@ -40,7 +40,8 @@ the launches it sums, from Nsight Compute's kernel-level counters (the `:caches`
   the L1TEX unit for reads, writes, and atomics and reductions as one field
   (`lts__t_sectors_srcunit_tex_op_{read,write,atom,red}`);
 - `dram_read_bytes`, `dram_write_bytes` — what DRAM read and wrote while the launches ran
-  (`dram__bytes_read`, `dram__bytes_write`);
+  (`dram__bytes_read`, `dram__bytes_write`; `dram__bytes_op_read`, `dram__bytes_op_write` on the
+  chips that name them so, the RTX 50 series among them);
 - `checks` — the two pages held against each other, `(; loads, stores, atomics)`: `loads` is
   L2 reads minus (requested loads − L1 hits), `stores` is L2 writes minus requested stores,
   `atomics` is L2 atomics minus requested atomics. See [`cache_traffic`](@ref) for what each
@@ -80,6 +81,12 @@ end
 # A kernel-level counter summed over the launches `rows` of `h`: `missing` when it was not collected or one
 # launch lacks it. The unit must be the expected base unit wherever the export gives units (a blank there is not
 # taken for the base unit); every value must be a whole number, which a Float64 holds exactly below 2^53.
+# The name `h` has a metric under: the preset's, or another name of it (`_NCU_SPELLINGS`); the preset's when it has none.
+function _spelled(h::HWCounters, name::String)
+    names = [name; get(_NCU_SPELLINGS, name, String[])]
+    i = findfirst(n -> haskey(h, n), names)
+    return i === nothing ? name : names[i]
+end
 function _cache_counter(h::HWCounters, rows, name::String, unit::String)
     haskey(h, name) || return missing
     u = get(h.units, name, missing)
@@ -298,7 +305,7 @@ function cache_traffic(h::HWCounters; traffic::Union{Nothing, MemoryTraffic} = n
     setting(k) = (v = get(h.provenance, k, missing); ismissing(v) ? missing : String(string(v)))
     passes = (p = get(h.provenance, "passes", missing); p isa Integer ? Int(p) : missing)
     c = CacheTraffic(h.kernel, length(rows), ids[rows], classes, l2r, l2w, l2a,
-        _cache_counter(h, rows, "dram__bytes_read.sum", "byte"), _cache_counter(h, rows, "dram__bytes_write.sum", "byte"),
+        _cache_counter(h, rows, _spelled(h, "dram__bytes_read.sum"), "byte"), _cache_counter(h, rows, _spelled(h, "dram__bytes_write.sum"), "byte"),
         checks, setting("cache_control"), setting("replay_mode"), passes, tie, notes)
     text, consistent = _cache_case(c)
     consistent || @warn "cache_traffic: $short: $text"

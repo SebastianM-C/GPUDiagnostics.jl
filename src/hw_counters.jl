@@ -72,15 +72,23 @@ Base.show(io::IO, h::HWCounters) = print(io, "HWCounters(", h.tool, ": ", length
     HWCounterAvailability
 
 Tool discovery, separate from permission to collect: `tool`, `executable` (path or
-`missing`), `available::Bool`, and `permitted::Union{Missing,Bool}`. A cheap discovery
-check leaves `permitted = missing`; only an actual profiling run establishes access.
+`missing`), `available::Bool`, `permitted::Union{Missing,Bool}`, `searched` (the
+executables looked for, in order: the one given, or the places [`hw_counter_status`](@ref)
+searches) and `detail` (why `permitted` is what it is; empty when not checked). Discovery
+([`hw_counter_status`](@ref)) leaves `permitted = missing`; only a profiling run
+([`hw_counter_permission`](@ref)) establishes access.
 """
 struct HWCounterAvailability
     tool::Symbol
     executable::Union{Missing, String}
     available::Bool
     permitted::Union{Missing, Bool}
+    searched::Vector{String}
+    detail::String
 end
+# 0.9's constructor
+HWCounterAvailability(tool, executable, available, permitted) =
+    HWCounterAvailability(tool, executable, available, permitted, String[], "")
 
 _counter_vendor(v::Symbol) = v in (:amd, :nvidia) ? v : throw(ArgumentError("unknown counter vendor :$v"))
 
@@ -100,17 +108,36 @@ returns `RocprofV3()`. CSV parsing does not use this hook or load an extension.
 """
 backend_counter_collector(b::Backend) = throw(BackendUnsupported(b, :hw_counters, :hw_counter_command))
 
-# The executable a collector runs when the caller passes none: a name looked up on PATH, or a
-# path the collector carries.
-_default_executable(c::HWCounterCollector) = String(_counter_tool(c))
+# The executables a collector looks for when the caller passes none, in order: names looked up on PATH
+# or paths. The first that exists is the one it runs.
+_executable_candidates(c::HWCounterCollector) = [String(_counter_tool(c))]
+function _default_executable(c::HWCounterCollector)
+    cs = _executable_candidates(c)
+    i = findfirst(x -> Sys.which(x) !== nothing, cs)
+    return i === nothing ? first(cs) : cs[i]
+end
+# Other names of a preset's metrics, which the command also asks for (see `_NCU_SPELLINGS`), and the preset
+# metrics a raw counter table does not hold: none by default.
+_metric_spellings(::HWCounterCollector) = Dict{String, Vector{String}}()
+_report_only_metrics(::HWCounterCollector) = String[]
+# A preset's metrics with each metric's other names after it.
+function _with_spellings(collector::HWCounterCollector, metrics)
+    spell = _metric_spellings(collector)
+    return unique!(String[m for c in metrics for m in (c, get(spell, c, String[])...)])
+end
 
 """    hw_counter_status(backend; executable = nothing) -> HWCounterAvailability
     hw_counter_status(collector::HWCounterCollector; executable = nothing)
 
 Discover the profiler executable without initializing a GPU or asserting profiling
 permissions. An unsupported backend reports unavailable. A supplied path can locate a
-tool outside PATH; for `ROCBackend()` the default is the rocprofv3 of the ROCm install
-AMDGPU loaded, when it has one (see [`RocprofV3`](@ref)). This does not run the tool.
+tool outside PATH. Without one, Nsight Compute is looked for on PATH, then in the CUDA
+toolkit (`\$CUDA_HOME/bin`, `\$CUDA_PATH/bin`, `/usr/local/cuda/bin`), then in the standalone
+installs under `/opt/nvidia/nsight-compute/<version>/`, newest version first; for
+`ROCBackend()` the default is the rocprofv3 of the ROCm install AMDGPU loaded, when it has
+one (see [`RocprofV3`](@ref)). `searched` lists the places looked at, in that order, and
+[`hw_counter_command`](@ref) runs the executable found. This does not run the tool: see
+[`hw_counter_permission`](@ref) for whether it may collect.
 """
 function hw_counter_status(b::Backend; kwargs...)
     supports(b, :hw_counters) || return HWCounterAvailability(:none, missing, false, missing)
@@ -118,8 +145,10 @@ function hw_counter_status(b::Backend; kwargs...)
 end
 function hw_counter_status(collector::HWCounterCollector; executable = nothing)
     tool = _counter_tool(collector)
-    path = Sys.which(executable === nothing ? _default_executable(collector) : String(executable))
-    return HWCounterAvailability(tool, something(path, missing), path !== nothing, missing)
+    searched = executable === nothing ? _executable_candidates(collector) : [String(executable)]
+    i = findfirst(c -> Sys.which(c) !== nothing, searched)
+    path = i === nothing ? missing : Sys.which(searched[i])
+    return HWCounterAvailability(tool, path, !ismissing(path), missing, searched, "")
 end
 
 """    hw_counters_available(backend; executable = nothing) -> Bool
@@ -129,6 +158,69 @@ Whether the backend has a collector and its tool is discoverable. This is NOT a 
 check; [`hw_counter_status`](@ref) leaves permission unknown and does not run the collector.
 """
 hw_counters_available(v::Union{Backend, HWCounterCollector}; kwargs...) = hw_counter_status(v; kwargs...).available
+
+# The package a child process loads to get the backend: the extensions name it (CUDA.jl defines `CUDABackend` in its
+# `CUDACore` subpackage, which an environment with CUDA cannot load by that name); otherwise the backend type's package.
+_backend_package(b::Backend) = nameof(Base.moduleroot(parentmodule(typeof(b))))
+
+"""
+    hw_counter_permission(backend; executable = nothing, timeout_s = 600, kwargs...) -> HWCounterAvailability
+
+Whether the profiler may collect counters here, found the only way it can be: by collecting. A
+child process of this Julia, with the active project, loads the backend's package (CUDA.jl,
+AMDGPU.jl) and launches one broadcast kernel on its default device, under
+[`hw_counter_command`](@ref) with the `:issue` preset (`kwargs` go to that command, e.g.
+`set`, or a rocprofv3 device qualifier). The result is the [`hw_counter_status`](@ref) of the
+collector with `permitted` and `detail` set:
+
+- `true` — a launch of the child has its counters;
+- `false` — the tool reported that the driver refused (Nsight Compute's `ERR_NVGPUCTRPERM`,
+  which it writes to its log file, not to the terminal; containers on rented GPUs often
+  refuse);
+- `missing` — neither: no tool found, the backend has no collector, or the run failed for
+  another reason (the package is not in the active project, no GPU); `detail` holds the
+  tool's or the child's last messages.
+
+It takes as long as starting Julia, loading the package and compiling one kernel under the
+profiler, tens of seconds; run it before a long job, not inside one. The answer is for this
+process's user and this device: another device or user can be allowed or refused otherwise.
+"""
+function hw_counter_permission(b::Backend; executable = nothing, timeout_s::Union{Nothing, Real} = 600, kwargs...)
+    st = hw_counter_status(b; executable)
+    result(permitted, detail) = HWCounterAvailability(st.tool, st.executable, st.available, permitted, st.searched, detail)
+    supports(b, :hw_counters) || return result(missing, "$(nameof(typeof(b))) has no counter collector")
+    st.available || return result(missing, "no $(st.tool) found; searched $(join(st.searched, ", "))")
+    pkg = _backend_package(b)
+    script = "using $pkg; a = $pkg.zeros(Float32, 1 << 16); a .+= 1f0; $pkg.synchronize()"
+    project = something(Base.active_project(), "@.")
+    child = `$(Base.julia_cmd()) --startup-file=no --project=$project -e $script`
+    return mktempdir() do dir
+        cmd = hw_counter_command(b, child; dir, name = "permission", executable = st.executable, timeout_s, kwargs...)
+        out = IOBuffer()
+        proc = run(pipeline(ignorestatus(cmd); stdout = out, stderr = out))
+        text = String(take!(out))
+        logs = join((read(f, String) for f in readdir(dir; join = true) if endswith(f, ".csv")), "\n")
+        if occursin("ERR_NVGPUCTRPERM", text) || occursin("ERR_NVGPUCTRPERM", logs)
+            return result(false, "the driver refused profiling access (ERR_NVGPUCTRPERM): this user may not read " *
+                "the GPU's performance counters on this system")
+        end
+        hs = try
+            hw_counter_kernels(dir; name = "permission")
+        catch e
+            e isa ArgumentError || rethrow()
+            sprint(showerror, e)
+        end
+        if hs isa Vector && any(h -> any(x -> !ismissing(x) && x > 0, h.values), hs)
+            n = sum(length, hs)
+            return result(true, "collected $(n) launch$(n == 1 ? "" : "es") of a broadcast kernel with $(st.executable)")
+        end
+        lines = filter(!isempty, strip.(split(text, '\n')))
+        errors = filter(l -> startswith(l, "ERROR:") || startswith(l, "==ERROR=="), lines)
+        last_lines = join(unique!([first(errors, 3); last(lines, 5)]), " | ")
+        return result(missing, "the collection gave no counters (exit code $(proc.exitcode))" *
+            (hs isa String ? ": " * hs : "") * (isempty(last_lines) ? "" : "; last output: " * last_lines))
+    end
+end
 
 """
     hw_counter_command(backend, cmd; set = :issue, dir, name,
@@ -151,7 +243,10 @@ group their counters: `(:traffic, :caches)` took five passes per launch on sm_90
 rocprofv3 1.1.0 a fifth TCC counter in one group aborted it (see the `:l2` notes); no AMD combination has
 been run. Record the
 combination in the readers' `provenance` as `counter_set = (:traffic, :caches)`, kept as
-`"traffic+caches"`. `metrics` overrides the presets. `executable` overrides the tool location. A finite timeout
+`"traffic+caches"`. A preset metric that some GPUs name differently is asked for under each name
+(on NVIDIA, `dram__bytes_read.sum` is `dram__bytes_op_read.sum` on the RTX 50 series): the tool
+leaves out the name the GPU does not have, and the readers take the one that is there. `metrics`
+overrides the presets and is passed as given. `executable` overrides the tool location. A finite timeout
 uses the external `timeout` utility; `nothing` disables it. The backend extension selects
 the collector. For an external workload, explicitly pass `RocprofV3()` or `NsightCompute()`
 without loading AMDGPU or CUDA. Vendor symbols are used only for offline parsing and preset
@@ -203,7 +298,7 @@ function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{
         if set === nothing && sections
             metrics = String[]
         else
-            metrics = _preset_metrics(vendor, something(set, :issue))
+            metrics = _with_spellings(collector, _preset_metrics(vendor, something(set, :issue)))
         end
     end
     metrics isa AbstractVector || throw(ArgumentError("metrics must be a vector of native names"))
@@ -407,13 +502,14 @@ function _close_window(b, dev)
     end
 end
 
-"""    hw_counter_export_command(report; output, executable = "ncu") -> Cmd
+"""    hw_counter_export_command(report; output, executable) -> Cmd
 
 Explicitly export a report (`.ncu-rep`, or `.ncu-repz` as Nsight Compute 2026.3.1 writes it) to
 raw CSV with the system tool. This returns a command;
 [`hw_counters`](@ref) itself never invokes external software. Output is overwritten by ncu.
+`executable` defaults to the ncu [`hw_counter_status`](@ref) finds (`"ncu"` when it finds none).
 """
-function hw_counter_export_command(report::AbstractString; output::AbstractString, executable::AbstractString = "ncu")
+function hw_counter_export_command(report::AbstractString; output::AbstractString, executable::AbstractString = _default_executable(NsightCompute()))
     return `$executable --import $report --csv --page raw --print-units base --log-file $output`
 end
 
@@ -440,11 +536,17 @@ and `counter_set`; only allowlisted measurement fields are retained, never comma
 A `counter_set` of several presets, `(:traffic, :caches)`, must name presets of the collection's
 vendor and is kept as `"traffic+caches"` (each preset once, in the order given, as the command
 collects them). Provenance is the caller's statement of how the collection was made; the reader
-does not check it against the collection.
+does not check the settings against the collection. When it names presets, the reader warns, by
+name, of each of their metrics that no dispatch of the collection has a value of (under any of its
+names, see [`hw_counter_command`](@ref)): the profilers leave out a metric the GPU or tool version
+does not have without a message (Nsight Compute 2025.4.1 and 2026.3.1 on sm_120), and whatever is
+derived from it is then `missing`. Pass the provenance of [`hw_counter_provenance`](@ref) to get
+that check.
 """
 function hw_counters(path::AbstractString; vendor = nothing, name = nothing, kernel = nothing, slots = nothing,
         device_overrides = Dict(), provenance = Dict(), required_metrics = nothing)
     file, collector, dispatches, rows, units = _counter_collection(path; vendor, name, device_overrides)
+    _warn_unreported(collector, file, provenance, dispatches, rows)
     ids, kname = _select_dispatches(dispatches, kernel)
     return _build_counters(collector, file, dispatches, rows, units, ids, kname; slots, provenance, required_metrics)
 end
@@ -458,13 +560,15 @@ Parse a collection that profiled several kernels (a window of a whole step, a se
 run) into one [`HWCounters`](@ref) per full kernel name, in the order the kernels first
 appear. `kernel` (substring or regex) keeps only the matching names; without it every kernel
 but AMD's runtime blit kernels is kept. `vendor`, `name`, `device_overrides` and `provenance`
-are those of [`hw_counters`](@ref); `slots` and `required_metrics` are not accepted (the first
-differs per kernel, and a metric can be absent for one kernel of a collection). Group and rank
+are those of [`hw_counters`](@ref), the warning of a preset's missing metrics included; `slots`
+and `required_metrics` are not accepted (the first differs per kernel, and a metric can be absent
+for one kernel of a collection). Group and rank
 the result with [`hw_counter_by_kernel`](@ref).
 """
 function hw_counter_kernels(path::AbstractString; vendor = nothing, name = nothing, kernel = nothing,
         device_overrides = Dict(), provenance = Dict())
     file, collector, dispatches, rows, units = _counter_collection(path; vendor, name, device_overrides)
+    _warn_unreported(collector, file, provenance, dispatches, rows)
     ids = findall(d -> _kernel_matches(kernel, d.kernel), dispatches)
     isempty(ids) && throw(ArgumentError("kernel selection matched no dispatch (available: $(join(unique(d.kernel for d in dispatches), ", ")))"))
     return [_build_counters(collector, file, dispatches, rows, units, filter(i -> dispatches[i].kernel == k, ids), k;
@@ -544,6 +648,31 @@ function _counter_provenance(input; vendor::Union{Nothing, Symbol} = nothing)
         out[String(k)] = v isa Symbol ? String(v) : v
     end
     return out
+end
+# The metrics of the presets the provenance names that no dispatch of the collection has a value of, under any of
+# their names: what the profiler was asked for and left out. Empty when the provenance names no preset of the
+# collector's vendor (a caller's `metrics`, ncu sections alone, or no provenance). The whole collection counts, not
+# the kernels a reader selects: a metric is left out per chip and tool version, not per kernel.
+function _unreported_metrics(collector::HWCounterCollector, provenance, dispatches, rows)
+    s = get(_counter_provenance(provenance), "counter_set", nothing)
+    s isa AbstractString || return String[]
+    vendor = _counter_vendor(collector)
+    presets = Symbol.(split(s, '+'))
+    all(p -> haskey(COUNTER_SETS[vendor], p), presets) || return String[]
+    spell = _metric_spellings(collector)
+    skip = _report_only_metrics(collector)
+    reported(m) = any(r -> !ismissing(get(r, m, missing)), rows) ||
+        any(d -> haskey(d.resources, m) || haskey(d.device, m), dispatches)
+    return [m for m in _preset_metrics(vendor, presets) if !(m in skip) && !any(reported, (m, get(spell, m, String[])...))]
+end
+function _warn_unreported(collector, file, provenance, dispatches, rows)
+    missed = _unreported_metrics(collector, provenance, dispatches, rows)
+    isempty(missed) && return
+    tool = _counter_tool(collector)
+    @warn "$(basename(file)): $(length(missed)) metric(s) of the `$(_counter_provenance(provenance)["counter_set"])` " *
+        "preset have no value in the collection: $(join(first(missed, 8), ", "))$(length(missed) > 8 ? " and $(length(missed) - 8) more" : ""). $tool leaves out a metric this GPU or tool " *
+        "version does not have, without a message; what is derived from it is missing"
+    return
 end
 _kernel_matches(k::Regex, name) = occursin(k, name)
 _kernel_matches(k::AbstractString, name) = occursin(k, name)

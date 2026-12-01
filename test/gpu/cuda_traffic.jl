@@ -22,8 +22,8 @@ include(joinpath(@__DIR__, "traffic_probe.jl"))
 
     exe = get(ENV, "GPUDIAGNOSTICS_COUNTER_TOOL", nothing)
     st = hw_counter_status(backend; executable = exe)
-    if !st.available
-        @info "memory traffic: Nsight Compute not found, skipping the measured half"
+    if !st.available || counters_refused()
+        @info "memory traffic: Nsight Compute not found or refused, skipping the measured half" COUNTER_ACCESS.detail
     else
         dir = mktempdir()
         probe = joinpath(@__DIR__, "traffic_probe.jl")
