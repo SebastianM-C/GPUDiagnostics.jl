@@ -296,8 +296,9 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "hw_counter_limiter turns them into a label. Memory throughput is the busiest of the memory units " *
         "(L1, L2, DRAM), so it can be high with DRAM idle. Each ratio is to the peak at its own unit's clock: " *
         "a lower SM clock (clock_control = :base, ncu's own default) raises the SM throughput against the " *
-        "DRAM throughput and can change the label. nvidia_elapsed_clock_GHz and nvidia_max_clock_GHz " *
-        "say which clock the collection ran at.",
+        "DRAM throughput and can change the label. nvidia_elapsed_clock_GHz says which clock the collection ran at; " *
+        "nvidia_max_clock_GHz is the device attribute max_gpu_frequency, the rated boost clock and not a ceiling: an " *
+        "RTX 5090 ran at 2.8 to 3.0 GHz under ncu 2026.3.1 (clock_control = :none, this package's default) against an attribute of 2.66 GHz (NVML's maximum SM clock 3.21).",
 )
 
 """

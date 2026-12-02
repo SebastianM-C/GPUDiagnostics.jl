@@ -27,3 +27,6 @@ with a compiled kernel, on real hardware through the hand-run `test/gpu` suite:
 GPUDIAGNOSTICS_GPU=cuda julia --project=test/gpu -e 'using Pkg; Pkg.resolve(); Pkg.instantiate(); include("test/gpu/runtests.jl")'
 GPUDIAGNOSTICS_GPU=rocm …
 ```
+
+Julia 1.10 ignores the `[sources]` entry that points `test/gpu` at the package, so there
+`Pkg.develop(path = pwd())` replaces `Pkg.resolve()`.

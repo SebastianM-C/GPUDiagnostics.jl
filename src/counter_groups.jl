@@ -183,7 +183,7 @@ function _limiter(means::AbstractDict; bound::Real = 0.6, low::Real = 0.4, occup
     clock = get(means, "nvidia_elapsed_clock_GHz", missing)
     max_clock = get(means, "nvidia_max_clock_GHz", missing)
     sol = string("SM ", _pct(sm), ", memory ", _pct(mem), " of peak", ismissing(clock) ? "" :
-        string(" at ", round(clock; digits = 2), ismissing(max_clock) ? "" : string(" of ", round(max_clock; digits = 2)), " GHz"))
+        string(" at ", round(clock; digits = 2), " GHz", ismissing(max_clock) ? "" : string(" (rated ", round(max_clock; digits = 2), ")")))
     dominant, fraction = sm >= mem ? (:compute, sm) : (:memory, mem)
     result(limiter, text) = (; limiter, dominant, fraction, top_stall = top, reason = sol * text * stall_text)
     if fraction >= bound
@@ -274,7 +274,9 @@ alone puts every kernel's reverse pass in one group, `"rev"`. Columns:
   lacks it);
 - `top_stalls`, the `top_stalls` largest NVIDIA stall reasons as `reason => cycles per issued
   instruction` (`selected` and `not_selected` excluded), and `limiter`, `dominant`, `fraction`
-  and `limiter_reason` from [`hw_counter_limiter`](@ref) with the `limiter` keywords.
+  and `limiter_reason` from [`hw_counter_limiter`](@ref) with the `limiter` keywords. The AMD
+  presets have no speed-of-light counters, so on AMD these are `missing` and `limiter_reason`
+  says so.
 
 Durations under replay (ncu) or with `clock_control = :base` are not the run's timings: the
 shares are comparable within the collection, the seconds are not comparable with a timed

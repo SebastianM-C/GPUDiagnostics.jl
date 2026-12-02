@@ -13,7 +13,9 @@
 # cycle counters read zero and the section fails on purpose.
 #
 # `Pkg.resolve()` first: the env dev-tracks the package, and a manifest resolved before a dependency
-# was added to Project.toml is not refreshed by `instantiate` alone.
+# was added to Project.toml is not refreshed by `instantiate` alone. Julia 1.10 ignores `[sources]`,
+# so there `Pkg.develop(path = pwd())` replaces `Pkg.resolve()` (in a scratch copy of the tree: it
+# writes the path into test/gpu/Project.toml).
 # One vendor per process (loading both vendor packages is not the point). The kernel under
 # test is a small KA kernel with a hot loop, so the resource report, the native / IR mix and
 # the FP64 issue floor all have something to say.
@@ -421,7 +423,10 @@ const PRIVATE_READ_LINE = findfirst(l -> occursin("GPUDIAG_PRIVATE_" * "READ", l
                     stalls = [k for k in keys(t[1]) if startswith(String(k), "nvidia_stall_")]
                     @info "limiter preset" passes = get(first(hs).provenance, "passes", missing) stall_reasons = length(stalls) rows = [(r.group, r.share, r.limiter, r.limiter_reason) for r in t]
                     @test gpu_arch(backend) in ("8.0", "12.0") ? length(stalls) == length(NVIDIA_STALL_REASONS) : !isempty(stalls)
-                    @test all(r -> 0 < r.nvidia_elapsed_clock_GHz <= 1.05 * r.nvidia_max_clock_GHz, t)   # short launches read a few % high
+                    # nvidia_max_clock_GHz is the rated clock, which a consumer part exceeds (RTX 5090: 2.8-3.0 GHz
+                    # against 2.66): bound the measured clock by NVML's maximum SM clock; short launches read a few % high
+                    nvml_max_GHz = CUDA.NVML.max_clock_info(CUDA.NVML.Device(CUDA.uuid(CUDA.device()))).sm / 1000
+                    @test all(r -> 0 < r.nvidia_elapsed_clock_GHz <= 1.05 * nvml_max_GHz && r.nvidia_max_clock_GHz > 0, t)
                     @test occursin("probe_under_profiler=ncu", logw)
                     copyrow = t[findfirst(r -> r.group == "window_copy", t)]
                     # Only the side: a 4 MiB copy is :latency_bound on an A100 (35 to 37 % of peak) and :mixed on an RTX PRO 6000.

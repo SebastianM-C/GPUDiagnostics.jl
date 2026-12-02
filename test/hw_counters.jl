@@ -679,7 +679,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test occursin("occupancy unknown", hw_counter_limiter((nvidia_sm_throughput = 0.1, nvidia_memory_throughput = 0.2)).reason)
         @test ismissing(hw_counter_limiter((nvidia_sm_throughput = NaN, nvidia_memory_throughput = 0.5)).limiter)
         # the SM clock the collection ran at is in the reason: the label depends on it
-        @test occursin("of peak at 2.0 of 2.66 GHz", hw_counter_limiter((nvidia_sm_throughput = 0.5, nvidia_memory_throughput = 0.5,
+        @test occursin("of peak at 2.0 GHz (rated 2.66)", hw_counter_limiter((nvidia_sm_throughput = 0.5, nvidia_memory_throughput = 0.5,
             nvidia_elapsed_clock_GHz = 1.998, nvidia_max_clock_GHz = 2.655)).reason)
         @test occursin("of peak at 2.0 GHz", hw_counter_limiter((nvidia_sm_throughput = 0.5, nvidia_memory_throughput = 0.5,
             nvidia_elapsed_clock_GHz = 1.998)).reason)
@@ -720,6 +720,18 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             cp(f, joinpath(d, "a_ncu.csv")); cp(f, joinpath(d, "b_ncu.csv"))
             @test_throws r"found 2 \(a_ncu\.csv, b_ncu\.csv\)" hw_counters(d; vendor = :nvidia)
         end
+        # rocprofv3's agent info alone: the counter table is missing, the agent info is not a broken one
+        mktempdir() do d
+            cp(joinpath(@__DIR__, "fixtures", "rocprof", "mi350x_agent_info.csv"), joinpath(d, "probe_agent_info.csv"))
+            for read in (() -> hw_counters(d; name = "probe"), () -> hw_counter_kernels(d))
+                err = try read(); nothing; catch e; e; end
+                @test err isa ArgumentError && occursin("no probe_counter_collection.csv", err.msg) && !occursin("has no counter table", err.msg)
+            end
+        end
+        # one reader per kernel: a multi-kernel collection points at the per-kernel readers, with a short list
+        err = try hw_counters(f); nothing; catch e; e; end
+        @test err isa ArgumentError && occursin("hw_counter_kernels", err.msg) && occursin("hw_counter_by_kernel", err.msg)
+        @test length(unique(h.kernel for h in hw_counter_kernels(f))) <= 8 || occursin(r"and \d+ more$", err.msg)
         @test GPUDiagnostics.Tables.istable(t)
         # AMD: shares from real durations, no limiter rules
         a = hw_counter_by_kernel(joinpath(@__DIR__, "fixtures", "rocprof", "sq2_counter_collection.csv"))
