@@ -84,7 +84,14 @@ const _AMD_COUNTERS = Dict{Symbol, Vector{String}}(
         "TCP_TOTAL_READ_sum", "TCP_TCC_READ_REQ_sum", "TCP_TOTAL_CACHE_ACCESSES_sum"],
     :fp64 => ["GRBM_GUI_ACTIVE", "SQ_INSTS_VALU_FMA_F64", "SQ_INSTS_VALU_ADD_F64",
         "SQ_INSTS_VALU_MUL_F64", "SQ_INSTS_VALU_TRANS_F64"],
+    :fp32 => ["GRBM_GUI_ACTIVE", "SQ_INSTS_VALU_FMA_F32", "SQ_INSTS_VALU_ADD_F32",
+        "SQ_INSTS_VALU_MUL_F32", "SQ_INSTS_VALU_TRANS_F32"],
     :l2 => ["GRBM_GUI_ACTIVE", "TCC_HIT_sum", "TCC_MISS_sum", "TCC_EA0_RDREQ_sum", "TCC_EA0_RDREQ_DRAM_sum"],
+)
+# Presets validated elsewhere than the gfx942 / rocprofv3 1.1.0 runs of the others.
+const _AMD_VALIDATED = Dict(
+    :fp32 => ["gfx942 / rocprofv3 1.4.1 / AMDGPU.jl's ROCm artifact, a Float32 kernel with a known FMA count (FMA exact; " *
+        "ADD from one add per work-item; MUL not checked against a known count)"],
 )
 
 # What each AMD preset answers, and the trap specific to it. Surfaced through `CounterSet.notes`.
@@ -114,6 +121,14 @@ const _AMD_PRESET_NOTES = Dict{Symbol, String}(
         "amd_insts_per_slot_valu_trans_f64). Validated on gfx942: 219.1 / 44.0 / 178.1 / 15.0 per slot " *
         "matched the static hot loop + second Newton pass exactly, bit-identical across dispatches; a " *
         "`c = a + b·1.5` probe gave 1.00 ADD + 1.00 MUL per element. gfx1100 exposes no F64 counters. One pass on gfx942.",
+    :fp32 => "FP32 VALU issue per wave: SQ_INSTS_VALU_FMA_F32, _ADD_F32, _MUL_F32, _TRANS_F32 plus GRBM_GUI_ACTIVE. " *
+        "× wave_size / slots is the FLOP count per slot (fp32_flop_per_slot = 2·FMA + ADD + MUL; TRANS is reported " *
+        "separately as amd_insts_per_slot_valu_trans_f32). A PACKED instruction counts once: v_pk_fma_f32 does two " *
+        "FMAs per lane and adds 1 to SQ_INSTS_VALU_FMA_F32 (gfx942: two independent Float32 FMA chains compiled to " *
+        "one v_pk_fma_f32 per iteration and read half the FMAs of the same work unpacked), and no gfx942 counter " *
+        "counts packed instructions. So fp32_flop_per_slot is a lower bound, exact only when the kernel has no " *
+        "v_pk_*_f32: check kernel_instruction_mix(…).opcodes. On gfx942 a 32-FMA-per-work-item kernel read " *
+        "exactly 32 FMA per slot. One pass on gfx942.",
     :l2 => "The L2 (TCC) and what leaves the die: TCC_HIT_sum, TCC_MISS_sum, TCC_EA0_RDREQ_sum (L2→fabric " *
         "reads), TCC_EA0_RDREQ_DRAM_sum (of those, to HBM) plus GRBM_GUI_ACTIVE: does the working set live " *
         "in L2 or in HBM (amd_l2_request_hit_rate, amd_l2_dram_read_frac; the medians / slots are requests " *
@@ -258,13 +273,15 @@ function _amd_derived(raw, d)
             startswith(c, "SQ_INSTS_") || continue
             out["amd_insts_per_slot_" * lowercase(c[10:end])] = _safe_ratio(raw[c] * prop("wave_size"), d.slots)
         end
-        for (op, native) in (("fma", "FMA"), ("add", "ADD"), ("mul", "MUL"))
-            c = "SQ_INSTS_VALU_" * native * "_F64"
-            haskey(raw, c) && (out["insts_per_slot_fp64_" * op] = _safe_ratio(raw[c] * prop("wave_size"), d.slots))
-        end
-        fma, add, mul = "SQ_INSTS_VALU_FMA_F64", "SQ_INSTS_VALU_ADD_F64", "SQ_INSTS_VALU_MUL_F64"
-        if all(c -> haskey(raw, c), (fma, add, mul))
-            out["fp64_flop_per_slot"] = _safe_ratio((2raw[fma] + raw[add] + raw[mul]) * prop("wave_size"), d.slots)
+        for (prec, suffix) in (("fp64", "_F64"), ("fp32", "_F32"))
+            for (op, native) in (("fma", "FMA"), ("add", "ADD"), ("mul", "MUL"))
+                c = "SQ_INSTS_VALU_" * native * suffix
+                haskey(raw, c) && (out["insts_per_slot_" * prec * "_" * op] = _safe_ratio(raw[c] * prop("wave_size"), d.slots))
+            end
+            fma, add, mul = ("SQ_INSTS_VALU_" * op * suffix for op in ("FMA", "ADD", "MUL"))
+            if all(c -> haskey(raw, c), (fma, add, mul))
+                out[prec * "_flop_per_slot"] = _safe_ratio((2raw[fma] + raw[add] + raw[mul]) * prop("wave_size"), d.slots)
+            end
         end
     end
     unit = prop("sq_cycle_unit")   # clocks per SQ wave-cycle count: 4 on CDNA, 1 on RDNA, missing if unknown (see _SQ_FAMILY)

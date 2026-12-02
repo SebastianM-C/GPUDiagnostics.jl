@@ -31,3 +31,14 @@ collections, always on one dispatch.
 sockets first, so the GPU's `Node_Id` (4) differs from its `Logical_Node_Id` (2), and the
 collection's `Agent_Id` (`Agent 2`) is the logical one. CPU names, PCI location, DRM minor,
 device / GPU / hive ids, capability and firmware fields are zeroed; process ids are replaced.
+
+## `fp32_*`, `fp32pk_*` — gfx942 (MI300X VF), rocprofv3 1.4.1 / AMDGPU.jl 2.12's ROCm artifact
+
+Float32 FMA counts. `fp32` is the `:fp32` preset (`GRBM_GUI_ACTIVE`, `SQ_INSTS_VALU_FMA/ADD/MUL/TRANS_F32`)
+on a KernelAbstractions kernel with 32 dependent `fma` per work-item, 4096 work-items (64 waves), three
+dispatches: `SQ_INSTS_VALU_FMA_F32` is 2048 per dispatch, so × 64 / 4096 = 32 per slot, exactly. `fp32pk`
+is two independent chains of 32 FMAs per work-item (`pk_two!`), which compiled to one `v_pk_fma_f32` per
+iteration: the counter again reads 2048 (32 per slot for 64 FMAs of work) — a packed instruction counts
+once. Its collection has `SQ_INSTS_VALU` and no `TRANS_F32`; the blit kernel the runtime launched first
+was removed. Agent info: both CPU sockets and both GPUs of the VM; CPU names, PCI location, DRM minor,
+device / GPU / hive ids, capability and firmware fields are zeroed; process and thread ids are replaced.

@@ -399,6 +399,41 @@ const PRIVATE_READ_LINE = findfirst(l -> occursin("GPUDIAG_PRIVATE_" * "READ", l
             @test all(k -> k == "gpudiagnostics_schema" || startswith(k, "hw_"), keys(dd))
             @test occursin("dispatches", sprint(show, hc))
 
+            # The :fp32 preset on known counts (fp32_probe.jl). AMD: CDNA only (gfx908, gfx90a, gfx94x, gfx95x; the
+            # FP32 counters are unchecked on RDNA and GCN), and not yet run on AMD hardware at all.
+            if VENDOR == "cuda" || occursin(r"^gfx9(08|0a|4\d|5\d)", string(first(hc.dispatches).device["architecture"]))
+                @testset ":fp32 preset on known counts" begin
+                    fname = "fp32"
+                    wl = `$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "fp32_probe.jl"))`
+                    kw = VENDOR == "cuda" ? (; launch_skip = 2, launch_count = 4) : (;)
+                    flog = joinpath(dir, fname * ".log")
+                    # the preset's counters, device-qualified on AMD when GPUDIAGNOSTICS_COUNTER_DEVICE says so
+                    sel = VENDOR == "cuda" || isempty(q) ? (; set = :fp32) : (; metrics = [m * q for m in COUNTER_SETS[:amd][:fp32].metrics])
+                    okf = success(pipeline(ignorestatus(hw_counter_command(backend, wl; sel..., dir, name = fname,
+                        executable = exe, kernel = "fp32_", kw...)); stdout = flog, stderr = flog))
+                    okf || foreach(l -> println(stderr, "  | ", l), readlines(flog)[max(1, end - 15):end])
+                    @test okf
+                    prov = hw_counter_provenance(backend; set = :fp32)
+                    @test Set(kernel_name_stem(h.kernel) for h in hw_counter_kernels(dir; name = fname, provenance = prov)) ==
+                        Set(["fp32_mix", "fp32_pair"])
+                    per(h, k) = unique(round.(hw_counter_derived(h)[k]; digits = 6))
+                    mix, pair = (hw_counters(dir; name = fname, kernel = k, slots = 4096 * 16, provenance = prov)
+                        for k in ("fp32_mix", "fp32_pair"))
+                    @test per(mix, "insts_per_slot_fp32_fma") == [64] && per(mix, "insts_per_slot_fp32_add") == [66] &&
+                        per(mix, "insts_per_slot_fp32_mul") == [64] && per(mix, "fp32_flop_per_slot") == [258]
+                    @test per(pair, "insts_per_slot_fp32_add") == [1] && per(pair, "insts_per_slot_fp32_mul") == [1]
+                    if VENDOR == "cuda"
+                        @test per(pair, "insts_per_slot_fp32_fma") == [128]
+                        f = hw_counter_derived(mix)["nvidia_fma_pipe_peak_fraction"]
+                        @test all(v -> 0 < v <= 1, f)
+                        @info ":fp32" passes = get(mix.provenance, "passes", missing) fma_pipe = f
+                    else   # packed: one v_pk_fma_f32 per iteration counts once
+                        @test per(pair, "insts_per_slot_fp32_fma") in ([64], [128])
+                        @info ":fp32" pair_fma_per_slot = per(pair, "insts_per_slot_fp32_fma")
+                    end
+                end
+            end
+
             if VENDOR == "cuda"
                 @testset "profiling window, stall / limiter presets, section set" begin
                     # window_probe.jl: 5 warm-up steps, then 2 fma + 1 copy launch inside hw_counter_window, 1 step after.

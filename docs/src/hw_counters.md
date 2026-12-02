@@ -237,6 +237,7 @@ tool is not found; `GPUDIAGNOSTICS_COUNTER_TOOL` points at one outside `PATH` an
 | `:occupancy` | resident waves and wait fractions (quad-cycle SQ counters) → latency-bound vs issue-bound | achieved warps per SM over active cycles → `nvidia_active_occupancy` |
 | `:memory` | TA / TD busy, TCP stalls, L1 miss → is the in-order vector-memory pipe the wall | DRAM bytes → achieved bandwidth |
 | `:fp64` | FMA / ADD / MUL / TRANS F64 per wave → `fp64_flop_per_slot` against the algorithmic count | DFMA / DADD / DMUL per thread → `fp64_flop_per_slot` |
+| `:fp32` | FMA / ADD / MUL / TRANS F32 per wave → `fp32_flop_per_slot`, a lower bound when the kernel has packed `v_pk_*_f32` (counted once) | FFMA / FADD / FMUL per thread → `fp32_flop_per_slot`, and the FMA pipe's fraction of peak → `nvidia_fma_pipe_peak_fraction` |
 | `:l2` | TCC hits / misses, fabric and HBM reads → does the working set live in L2 or HBM | hits over all L2 sector lookups, of every source and operation → `nvidia_l2_sector_hit_rate`; in measured runs write lookups were reported as hits, so it is not a read hit rate (item 9 of [Reading the counters](@ref)) |
 | `:stalls` | — (no per-reason counters; `:occupancy` splits waiting on data from waiting on the arbiter) | cycles per issued instruction spent in each warp stall reason → `nvidia_stall_<reason>` |
 | `:limiter` | — | speed of light (SM, memory, DRAM throughput as fractions of peak), achieved and theoretical occupancy, and the stalls → `hw_counter_limiter` |
@@ -249,7 +250,7 @@ preset. Print `COUNTER_SETS[:amd][:memory].notes` before interpreting a collecti
 
 `COUNTER_SETS[vendor][intent]` is a `CounterSet` with native metrics, validation context,
 known pass count (or `missing`), and notes. Intents are `:issue`, `:occupancy`, `:memory`,
-`:fp64`, and `:l2` on both vendors, plus `:stalls`, `:limiter`, `:traffic` and `:caches` on NVIDIA. Use
+`:fp64`, `:fp32` and `:l2` on both vendors, plus `:stalls`, `:limiter`, `:traffic` and `:caches` on NVIDIA. Use
 `metrics = ["native_metric", ...]` for a custom collection.
 
 Several presets go into one collection as a tuple or vector, `set = (:traffic, :caches)`: the
@@ -270,13 +271,14 @@ output is not in the repository):
 On AMD the union goes to rocprofv3 as one `--pmc` group, which this package does not check
 against the hardware's counter limits: on gfx942 with rocprofv3 1.1.0 a fifth TCC counter in one
 group aborted rocprofv3 (item 5 below). No AMD combination has been run.
-AMD presets fit one pass on gfx942 with rocprofv3 1.1.0 / ROCm 7.2.4; parser and derived
+AMD presets fit one pass on gfx942 with rocprofv3 1.1.0 / ROCm 7.2.4 (`:fp32` with rocprofv3 1.4.1
+from AMDGPU.jl's ROCm artifact); parser and derived
 quantity tests use saved MI300X captures. Passing a GPU execution test does not validate
 hardware-counter collection. Capacity and metric support on other architectures require
 validation. NVIDIA metric support and replay cost also vary by GPU and profiler version.
 On a bounded sm_120 FMA probe with ncu 2025.4.1,
-issue/occupancy/memory used one pass and FP64/L2 used three; with ncu 2026.3.1, stalls used
-seven, and limiter fifteen before it collected the SM clock; on sm_80, six and eleven (with it). These are validation
+issue/occupancy/memory used one pass and FP64/L2 used three; with ncu 2026.3.1, FP32 used three
+(on a Float32 known-count probe), stalls used seven, and limiter fifteen before it collected the SM clock; on sm_80, six and eleven (with it). These are validation
 observations, not portable guarantees; query the target tool first.
 
 Commands use `timeout -k` to bound the profiler and workload if collection hangs. Set
@@ -419,9 +421,18 @@ already cost time (rocprofv3 1.1.0 on gfx942 unless stated):
    reproduced the static hot loop's FMA / ADD / MUL / TRANS counts per slot exactly, bit-identical
    across dispatches — the check to repeat on a new architecture before trusting a preset.
 7. **NVIDIA thread-instruction metrics are per thread**, so `/ slots` directly, no wave factor.
-   `nvidia_fp64_pipe_peak_fraction` needs `sm__pipe_fp64_cycles_active.avg.pct_of_peak_sustained_active`,
-   which is not in the `:fp64` preset; add it through `metrics` when the question is "is the FP64
-   pipe the wall" (a kernel at 88 % pipe fraction gained only 7–9 % from removing integer work).
+   `nvidia_fp64_pipe_peak_fraction` (in the `:fp64` preset) answers "is the FP64 pipe the wall" (a
+   kernel at 88 % pipe fraction gained only 7–9 % from removing integer work).
+   `nvidia_fma_pipe_peak_fraction` (in `:fp32`) is the same for the FMA pipe, which also runs FP32
+   compares, conversions and integer multiply-adds, so it bounds the FP32 arithmetic from above.
+   The `:fp32` counts were exact on known-count Float32 kernels on sm_120, sm_90 and sm_80 (64 FFMA, 66 FADD,
+   64 FMUL per thread; 128 FFMA from two independent chains, which compiled to plain FFMAs there).
+   On AMD a packed `v_pk_fma_f32` (two FMAs per lane) counts once in `SQ_INSTS_VALU_FMA_F32`: two
+   independent Float32 chains on gfx942 compiled to one per iteration and read half their FMAs
+   (fixture `fp32pk_*`), and no gfx942 counter counts packed instructions, so `fp32_flop_per_slot`
+   is exact only for a kernel without `v_pk_*_f32` in `kernel_instruction_mix(…).opcodes`.
+   For a table of every kernel of a step, `hw_counter_by_kernel(dir; slots = :threads, …)` makes
+   the per-slot columns per work-item of each launch (its grid size).
 8. **gfx1100 (Radeon Pro W7900) is validated for the SQ counters, nothing else.** It exposes no
    F64, TA / TD / TCP or TCC counters, so only `SQ_*` and `GRBM_GUI_ACTIVE` can be collected and
    the `:memory`, `:fp64` and `:l2` presets do not apply. A W7900 collection (fixture `w7900_*`)
@@ -542,14 +553,15 @@ report the number of contributing observations.
 
 | Key | Meaning |
 |---|---|
-| `insts_per_slot_fp64_fma/add/mul` | NVIDIA predicated-on thread instructions / slots; AMD wave instructions × wave size / slots (assumes full active waves; divergence can overestimate active-lane work). |
-| `fp64_flop_per_slot` | Twice FMA plus add and multiply counts; excludes transcendental seeds and matrix work. |
+| `insts_per_slot_fp64_fma/add/mul`, `insts_per_slot_fp32_fma/add/mul` | NVIDIA predicated-on thread instructions / slots; AMD wave instructions × wave size / slots (assumes full active waves; divergence can overestimate active-lane work). |
+| `fp64_flop_per_slot`, `fp32_flop_per_slot` | Twice FMA plus add and multiply counts; excludes transcendental seeds and matrix work. On AMD a packed instruction counts once, so `fp32_flop_per_slot` is a lower bound for code with `v_pk_*_f32`. |
 | `amd_active_clock_GHz` | `GRBM_GUI_ACTIVE / n_xcd / duration_s / 1e9`; equals engine clock only while every die stays busy, and reads high for dispatches shorter than a few hundred µs (the counter window is about 7 µs longer than the dispatch on the MI300X). |
 | `amd_elapsed_occupancy` | `sq_cycle_unit × SQ_WAVE_CYCLES / (GRBM_GUI_ACTIVE / n_xcd) / n_cu / max_waves_per_cu`; the unit is 4 on CDNA, 1 on RDNA. |
 | `nvidia_active_occupancy` | SM active-warp percentage of sustained peak over active cycles / 100. Its averaging window differs from AMD's estimate. |
 | `amd_l2_request_hit_rate` | TCC hits / (hits + misses). |
 | `nvidia_l2_sector_hit_rate` | L2 sector lookup hits over all L2 sector lookups, of every source and operation, / 100; in measured runs write lookups were reported as hits and the value exceeded 1, unexplained (item 9 of [Reading the counters](@ref)); not the share of reads L2 served; sectors and requests are distinct denominators. |
 | `nvidia_fp64_pipe_peak_fraction` | FP64 pipe percentage of sustained peak over active cycles / 100; not a portable fraction of wall time issuing FP64. |
+| `nvidia_fma_pipe_peak_fraction` | The same for the FMA pipe (`:fp32`), which also runs FP32 compares, conversions and integer multiply-adds. |
 
 AMD issue, wait, residency and unit-busy estimates keep `amd_` names. The formulas retain
 the SQ wave-cycle unit and the die / engine dimensions AMD's own derived metrics use. Native

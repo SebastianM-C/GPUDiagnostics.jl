@@ -13,6 +13,16 @@ process-name, path, and topology fields and tool log messages were removed.
 The marketing name was replaced by a generic label. Numeric counters, units,
 durations, and kernel name are unchanged.
 
+`fp32_ncu.csv` is a trimmed raw-page export of the `:fp32` preset from Nsight Compute 2026.3.1 on a
+GPU with compute capability 12.0 (`test/gpu/fp32_probe.jl`, `launch_skip = 2`, `launch_count = 4`
+over both kernels, clock control `none`): one launch of `fp32_mix!` (per thread 64 FFMA, 66 FADD,
+64 FMUL) and three of `fp32_pair!` (128 FFMA, 1 FADD, 1 FMUL), 65,536 threads each, three replay
+passes. Only the identity and geometry columns, the device's maximum-frequency attribute, the
+duration, the launch attributes, the pass count and the preset's metrics remain. Process,
+context, stream and device identifiers were replaced with fixed test values on every data row,
+and the marketing name by a generic label; host, process-name and topology fields and
+the tool's log lines were removed. Values, units and kernel names are unchanged.
+
 `multikernel_ncu.csv` is a trimmed raw-page export of an Nsight Compute 2025.4.1
 collection on a GPU with compute capability 12.0 (the `--set detailed --section
 WarpStateStats --section SchedulerStats` collection of issue #53), `--profile-from-start
