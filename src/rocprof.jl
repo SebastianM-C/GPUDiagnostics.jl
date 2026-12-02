@@ -87,11 +87,19 @@ const _AMD_COUNTERS = Dict{Symbol, Vector{String}}(
     :fp32 => ["GRBM_GUI_ACTIVE", "SQ_INSTS_VALU_FMA_F32", "SQ_INSTS_VALU_ADD_F32",
         "SQ_INSTS_VALU_MUL_F32", "SQ_INSTS_VALU_TRANS_F32"],
     :l2 => ["GRBM_GUI_ACTIVE", "TCC_HIT_sum", "TCC_MISS_sum", "TCC_EA0_RDREQ_sum", "TCC_EA0_RDREQ_DRAM_sum"],
+    :dram_read => ["GRBM_GUI_ACTIVE", "TCC_BUBBLE_sum", "TCC_EA0_RDREQ_sum", "TCC_EA0_RDREQ_32B_sum"],
+    :dram_write => ["GRBM_GUI_ACTIVE", "TCC_EA0_WRREQ_sum", "TCC_EA0_WRREQ_64B_sum"],
 )
 # Presets validated elsewhere than the gfx942 / rocprofv3 1.1.0 runs of the others.
 const _AMD_VALIDATED = Dict(
     :fp32 => ["gfx942 / rocprofv3 1.4.1 / AMDGPU.jl's ROCm artifact, a Float32 kernel with a known FMA count (FMA exact; " *
         "ADD from one add per work-item; MUL not checked against a known count)"],
+    :dram_read => ["not run: TCC_BUBBLE_sum has not been collected. On gfx942 (rocprofv3 1.4.1) TCC_EA0_RDREQ_sum × 128 B " *
+        "matched a stream's 256 MiB of reads with TCC_EA0_RDREQ_32B_sum 0, which this formula gives if every read is a " *
+        "128-byte TCC_BUBBLE request"],
+    :dram_write => ["gfx942 / rocprofv3 1.4.1 / AMDGPU.jl's ROCm artifact, known-answer kernels: its two TCC counters in " *
+        "one group of four with TCC_EA0_WRREQ_DRAM_sum and TCC_WRITEBACK_sum; 256 MiB written by a stream and by a " *
+        "fill gave exactly 256 MiB"],
 )
 
 # What each AMD preset answers, and the trap specific to it. Surfaced through `CounterSet.notes`.
@@ -127,8 +135,19 @@ const _AMD_PRESET_NOTES = Dict{Symbol, String}(
         "FMAs per lane and adds 1 to SQ_INSTS_VALU_FMA_F32 (gfx942: two independent Float32 FMA chains compiled to " *
         "one v_pk_fma_f32 per iteration and read half the FMAs of the same work unpacked), and no gfx942 counter " *
         "counts packed instructions. So fp32_flop_per_slot is a lower bound, exact only when the kernel has no " *
-        "v_pk_*_f32: check kernel_instruction_mix(…).opcodes. On gfx942 a 32-FMA-per-work-item kernel read " *
+        "v_pk_*_f32: kernel_instruction_mix(…).counts.fp32_packed is their static count. On gfx942 a 32-FMA-per-work-item kernel read " *
         "exactly 32 FMA per slot. One pass on gfx942.",
+    :dram_read => "Bytes the L2 read from memory (EA): TCC_BUBBLE_sum (128-byte requests), TCC_EA0_RDREQ_sum (all) and " *
+        "TCC_EA0_RDREQ_32B_sum plus GRBM_GUI_ACTIVE → dram_read_bytes = 128·BUBBLE + 64·(RDREQ − BUBBLE − RDREQ_32B) + " *
+        "32·RDREQ_32B, rocprofv3's own FETCH_SIZE formula (gfx942 counter list) in bytes. It counts every EA read, so " *
+        "on a GPU that reads host or peer memory it is more than HBM. The reads and writes need five TCC counters " *
+        "together, one more than gfx942's TCC block collects in a pass, hence :dram_read and :dram_write (NVIDIA has " *
+        "both in :dram). Not run: TCC_BUBBLE_sum has not been collected yet; on gfx942 TCC_EA0_RDREQ_sum × 128 matched " *
+        "a stream's 256 MiB of reads (RDREQ_32B 0), what this formula gives when every read is a 128-byte one.",
+    :dram_write => "Bytes the L2 wrote to memory (EA): TCC_EA0_WRREQ_sum (all) and TCC_EA0_WRREQ_64B_sum plus " *
+        "GRBM_GUI_ACTIVE → dram_write_bytes = 64·WRREQ_64B + 32·(WRREQ − WRREQ_64B), rocprofv3's own WRITE_SIZE formula " *
+        "in bytes. Every EA write, host and peer ones included. On gfx942 a stream and a fill that each wrote 256 MiB " *
+        "gave exactly 256 MiB (every write a 64-byte one). One pass on gfx942 (rocprofv3 1.4.1).",
     :l2 => "The L2 (TCC) and what leaves the die: TCC_HIT_sum, TCC_MISS_sum, TCC_EA0_RDREQ_sum (L2→fabric " *
         "reads), TCC_EA0_RDREQ_DRAM_sum (of those, to HBM) plus GRBM_GUI_ACTIVE: does the working set live " *
         "in L2 or in HBM (amd_l2_request_hit_rate, amd_l2_dram_read_frac; the medians / slots are requests " *
@@ -306,6 +325,12 @@ function _amd_derived(raw, d)
     end
     ratio("amd_l1_miss", "TCP_TCC_READ_REQ_sum", "TCP_TOTAL_CACHE_ACCESSES_sum")
     ratio("amd_l2_dram_read_frac", "TCC_EA0_RDREQ_DRAM_sum", "TCC_EA0_RDREQ_sum")
+    # Memory bytes by rocprofv3's FETCH_SIZE and WRITE_SIZE formulas (the gfx942 counter list), in bytes
+    b, rd, r32 = "TCC_BUBBLE_sum", "TCC_EA0_RDREQ_sum", "TCC_EA0_RDREQ_32B_sum"
+    all(c -> haskey(raw, c), (b, rd, r32)) &&
+        (out["dram_read_bytes"] = 128 * raw[b] + 64 * (raw[rd] - raw[b] - raw[r32]) + 32 * raw[r32])
+    wr, w64 = "TCC_EA0_WRREQ_sum", "TCC_EA0_WRREQ_64B_sum"
+    haskey(raw, wr) && haskey(raw, w64) && (out["dram_write_bytes"] = 64 * raw[w64] + 32 * (raw[wr] - raw[w64]))
     haskey(raw, "TCC_HIT_sum") && haskey(raw, "TCC_MISS_sum") &&
         (out["amd_l2_request_hit_rate"] = _safe_ratio(raw["TCC_HIT_sum"], raw["TCC_HIT_sum"] + raw["TCC_MISS_sum"]))
     for (key, c) in (("wave_wait_frac", "SQ_WAIT_ANY"), ("wave_wait_inst_frac", "SQ_WAIT_INST_ANY"),

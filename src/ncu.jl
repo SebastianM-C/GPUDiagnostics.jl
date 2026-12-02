@@ -183,6 +183,7 @@ const _NCU_COUNTERS = Dict(
         "smsp__sass_thread_inst_executed_op_fadd_pred_on.sum", "smsp__sass_thread_inst_executed_op_fmul_pred_on.sum",
         "sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active"],
     :l2 => ["gpu__time_duration.sum", "lts__t_sector_hit_rate.pct"],
+    :dram => ["gpu__time_duration.sum", "dram__bytes_read.sum", "dram__bytes_write.sum"],
     :stalls => ["gpu__time_duration.sum"; _NCU_STALLS],
     :limiter => ["gpu__time_duration.sum"; _NCU_SOL; _NCU_STALLS],
     :traffic => ["gpu__time_duration.sum"; _NCU_TRAFFIC_TOTALS; _NCU_INSTRUCTION],
@@ -193,9 +194,12 @@ const _NCU_COUNTERS = Dict(
 # was only counted (15) before it collected the SM clock.
 const _NCU_PASSES = Dict(:issue => 1, :occupancy => 1, :memory => 1, :fp64 => 3, :fp32 => 3, :l2 => 3, :stalls => 7, :limiter => 11,
     :traffic => 5,   # on sm_90 with ncu 2026.1.0 and on sm_80 with 2026.3.1
-    :caches => 1)    # alone, on sm_90 with ncu 2026.1.0: see _NCU_VALIDATED for the others and for (:traffic, :caches)
+    :caches => 1,   # alone, on sm_90 with ncu 2026.1.0: see _NCU_VALIDATED for the others and for (:traffic, :caches)
+    :dram => 1)     # alone, on sm_120 with ncu 2026.3.1
 
 const _NCU_VALIDATED = Dict(
+    :dram => ["sm_120 / ncu 2026.3.1 / RTX 5090, the GPU suite's cache probe, 1 pass (3 with :fp32); the " *
+        "dram__bytes_op_* spelling of the part read under the preset's names"],
     :fp32 => ["sm_120 / ncu 2026.3.1 / RTX 5090, Float32 kernels with known counts (test/gpu/fp32_probe.jl), 3 passes",
         "sm_90 / ncu 2026.3.1 / H100 PCIe, the same kernels in the GPU suite, 3 passes",
         "sm_80 / ncu 2026.3.1 / A100 PCIe, the same kernels: FFMA / FADD / FMUL exact"],
@@ -231,14 +235,19 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "the FMA pipe (fmaheavy + fmalite) also runs FP32 compares, conversions and integer multiply-adds, so the " *
         "fraction is an upper bound on FP32 arithmetic. Exact on known-count Float32 kernels: 64 FFMA, 66 FADD and " *
         "64 FMUL per thread, and 128 FFMA from two independent chains. On sm_120 the FFMA count also includes FHFMA " *
-        "(ncu's description); half-precision HFMA2 / HADD2 and tensor-core work are not counted. A paired FP32 " *
-        "instruction (FFMA2 and the like, on parts that have it) was not seen on sm_120, where two independent " *
-        "chains compiled to two FFMAs, so how it would count is not validated.",
+        "(ncu's description); half-precision HFMA2 / HADD2 and tensor-core work are not counted. No paired FP32 " *
+        "instruction was seen: two independent chains compiled to plain FFMAs on sm_80, sm_90 and sm_120, and when " *
+        "cross-compiled for sm_100 and sm_103.",
     :fp64 => "Predicated-on DFMA / DADD / DMUL thread instructions: per-THREAD counts, so / slots " *
         "directly (no wave factor); fp64_flop_per_slot = 2·FMA + ADD + MUL. Plus the FP64 pipe's " *
         "active-cycle fraction of its sustained peak (sm__pipe_fp64_cycles_active…pct_of_peak_sustained_active " *
         "→ nvidia_fp64_pipe_peak_fraction), the question 'is the FP64 pipe the wall': a kernel at 88 % " *
         "pipe fraction gained only 7–9 % from removing integer work. Three to four replay passes on sm_120.",
+    :dram => "DRAM bytes read and written during the launch (dram__bytes_read.sum, dram__bytes_write.sum; " *
+        "dram__bytes_op_read / _op_write on the parts that spell them so, requested too) → dram_read_bytes, " *
+        "dram_write_bytes, the names the AMD :dram_read and :dram_write presets give. What DRAM did while the launch ran: on a GPU that " *
+        "runs other work at the same time, not only this launch's traffic. The same two metrics as in :caches, " *
+        "which also has the L1 and L2 side.",
     :l2 => "lts__t_sector_hit_rate.pct (nvidia_l2_sector_hit_rate), which ncu --query-metrics describes as the " *
         "\"proportion of L2 sector lookups that hit\": its lookups are all of L2's, of every source and operation. " *
         "Measured, not NVIDIA's definition: write lookups were reported as hits, so it is not a read hit rate. A kernel " *
@@ -320,7 +329,9 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
     COUNTER_SETS
 
 Intent-based presets: `COUNTER_SETS[:amd][:issue]` / `COUNTER_SETS[:nvidia][:issue]`,
-plus `:occupancy`, `:memory`, `:fp64`, `:fp32` and `:l2` for both vendors, and on NVIDIA `:stalls`
+plus `:occupancy`, `:memory`, `:fp64`, `:fp32` and `:l2` for both vendors, DRAM bytes as `:dram` on NVIDIA and
+`:dram_read` / `:dram_write` on AMD (the same derived keys; AMD needs five L2 counters for both, one more than
+a pass collects), and on NVIDIA `:stalls`
 (warp stall reasons, see [`NVIDIA_STALL_REASONS`](@ref)), `:limiter` (speed of light,
 occupancy and stalls: the inputs of [`hw_counter_limiter`](@ref)), `:traffic` (memory
 traffic per instruction, read with [`hw_counter_instructions`](@ref) and joined onto a listing
@@ -331,7 +342,8 @@ waiting on data. Each value is a [`CounterSet`](@ref) whose
 `notes` say what the preset answers, how its raw values must be read (which counters are
 per-wave, per-thread, event counts or quad-cycles) and the trap specific to it — read them
 before interpreting a collection. AMD sets are validated on gfx942 with rocprofv3 1.1.0,
-ROCm 7.2.4 (`:fp32` with rocprofv3 1.4.1), and each fits one pass there; the L2 set is at the TCC block's four-counter
+ROCm 7.2.4 (`:fp32` and `:dram_write` with rocprofv3 1.4.1), and each fits one pass there, except `:dram_read`, which has
+not been run (its pass count is `missing`); the L2 set is at the TCC block's four-counter
 capacity, and exceeding a block's capacity aborts rocprofv3 and hangs the workload (hence
 `timeout -k` in [`hw_counter_command`](@ref)). NVIDIA presets were collected on sm_120 with ncu
 2025.4.1, `:stalls`, `:limiter` and `:fp32` with 2026.3.1 on sm_80 and sm_120 (see `validated_on`, whose first
@@ -340,9 +352,10 @@ workloads or other GPUs. Raw custom `metrics` remain available. Unsupported metr
 errors from the collector, never silently replaced with different measurements.
 """
 const COUNTER_SETS = Dict(
-    :amd => Dict(k => CounterSet(copy(_AMD_COUNTERS[v]), get(_AMD_VALIDATED, k, ["gfx942 / rocprofv3 1.1.0 / ROCm 7.2.4"]), 1,
+    :amd => Dict(k => CounterSet(copy(_AMD_COUNTERS[v]), get(_AMD_VALIDATED, k, ["gfx942 / rocprofv3 1.1.0 / ROCm 7.2.4"]), k === :dram_read ? missing : 1,
         _AMD_PRESET_NOTES[k]) for (k, v) in
-        (:issue => :sq_issue, :occupancy => :sq_waves, :memory => :l1_pipe, :fp64 => :fp64, :fp32 => :fp32, :l2 => :l2)),
+        (:issue => :sq_issue, :occupancy => :sq_waves, :memory => :l1_pipe, :fp64 => :fp64, :fp32 => :fp32, :l2 => :l2,
+            :dram_read => :dram_read, :dram_write => :dram_write)),
     :nvidia => Dict(k => CounterSet(copy(v), get(_NCU_VALIDATED, k, ["sm_120 / ncu 2025.4.1 / bounded FMA probe"]), get(_NCU_PASSES, k, missing),
         _NCU_PRESET_NOTES[k]) for (k, v) in _NCU_COUNTERS),
 )
@@ -515,6 +528,16 @@ function _nvidia_derived(raw, d, units)
     percent("nvidia_l2_sector_hit_rate", "lts__t_sector_hit_rate.pct")
     percent("nvidia_fp64_pipe_peak_fraction", "sm__pipe_fp64_cycles_active.avg.pct_of_peak_sustained_active")
     percent("nvidia_fma_pipe_peak_fraction", "sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active")
+    for (key, name) in (("dram_read_bytes", "dram__bytes_read.sum"), ("dram_write_bytes", "dram__bytes_write.sum"))
+        names = [name; get(_NCU_SPELLINGS, name, String[])]
+        i = findfirst(n -> !ismissing(get(raw, n, missing)), names)   # a column of another chip's rows can be present and empty
+        i === nothing && continue
+        c = names[i]
+        u = get(units, c, missing)
+        scale = ismissing(u) ? 1.0 : get(Dict("byte" => 1.0, "Kbyte" => 1e3, "Mbyte" => 1e6, "Gbyte" => 1e9), u, missing)
+        ismissing(scale) && throw(ArgumentError("unexpected unit $u for $c"))
+        out[key] = raw[c] * scale
+    end
     percent("nvidia_sm_throughput", "sm__throughput.avg.pct_of_peak_sustained_elapsed")
     percent("nvidia_memory_throughput", "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed")
     percent("nvidia_dram_throughput", "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed")

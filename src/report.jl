@@ -12,7 +12,10 @@
 
 Version of the key layout [`diagnostics_dict`](@ref) writes. Every dict carries it under
 `"gpudiagnostics_schema"` (unprefixed, so a manifest merging several dicts holds it once). Keys
-are additive within a schema; version 2 introduces the unified hardware-counter layout.
+are additive within a schema; version 2 introduces the unified hardware-counter layout. One value
+changed meaning within version 2: since the `fp32_packed` class, `<prefix>fp32` of an instruction mix
+leaves out CDNA packed FP32 (`v_pk_fma/mul/add_f32`), which it held before; a kernel without them
+reads the same.
 """
 const GPUDIAGNOSTICS_SCHEMA = 2
 
