@@ -8,8 +8,10 @@
 
 The kernel's name without its parameter list, the `gpu_` prefix KernelAbstractions adds, and
 one trailing underscore (a Julia `!` becomes `_`): `"gpu_resort_rank_kernel_(CompilerMetadata<…>, …)"`
-→ `"resort_rank_kernel"`. The default grouping of [`hw_counter_by_kernel`](@ref), which merges
-the launches of one Julia kernel compiled for different argument types. Kernels that are told
+→ `"resort_rank_kernel"`. It merges the launches of one Julia kernel compiled for different
+argument types; [`kernel_group`](@ref), the default grouping of [`hw_counter_by_kernel`](@ref),
+builds on it. `kernel_name_stem(name, signature)` ignores the signature, so that it can be
+passed as the `group` of [`kernel_times_by_kernel`](@ref). Kernels that are told
 apart by their argument types alone (a `foreachindex` loop, a broadcast) therefore share one
 group, and so do `foo` and `foo!`: pass `group = identity` (or your own function) to keep them
 separate. C++ template arguments stay in the name; a parenthesis in a C++ return type
@@ -17,6 +19,89 @@ separate. C++ template arguments stay in the name; a parenthesis in a C++ return
 function kernel_name_stem(name::AbstractString)
     s = chopsuffix(chopprefix(strip(_without_parameters(name)), "gpu_"), "_")
     return isempty(s) ? String(name) : String(s)
+end
+kernel_name_stem(name::AbstractString, signature::AbstractString) = kernel_name_stem(name)
+
+"""    KA_ENZYME_KERNELS
+
+The kernels KernelAbstractions' Enzyme extension compiles to differentiate a kernel, by the stem
+of their name, with the tag [`kernel_group`](@ref) gives them: `"aug_fwd" => "aug"` (the
+augmented forward pass, which records the tape), `"fwd" => "fwd"` (forward mode) and
+`"rev" => "rev"` (the reverse pass). Each takes the kernel it differentiates as its second
+argument."""
+const KA_ENZYME_KERNELS = ("aug_fwd" => "aug", "fwd" => "fwd", "rev" => "rev")
+
+"""    kernel_group(name, signature = ""; wrappers = KA_ENZYME_KERNELS) -> String
+
+The group of a kernel for [`hw_counter_by_kernel`](@ref) and [`kernel_times_by_kernel`](@ref):
+[`kernel_name_stem`](@ref) without a leading `#` or a trailing `!`, so that the Julia name of a
+kernel (`#gpu_push_kernel!`, as [`kernel_times`](@ref) rows have it) and the profiler's
+(`gpu_push_kernel_(…)`) give one group, except for the
+kernels that differentiate another kernel. Those
+are named after the kernel they differentiate, with a tag: `"push_kernel [rev]"` for the
+reverse pass of `push_kernel!`, where the stem is `"rev"` for every kernel's reverse pass.
+
+`wrappers` lists the stems of such kernels and their tags, as pairs (the default is
+[`KA_ENZYME_KERNELS`](@ref)); a wrapper takes the differentiated kernel as its second
+argument. The kernel is read from `signature` when it is given (the argument-type tuple of a
+[`CompiledKernel`](@ref) or a [`kernel_times`](@ref) row, `Tuple{…, typeof(Mod.gpu_push_kernel!), …}`),
+else from the second parameter of `name` (Nsight Compute's demangled name,
+`rev(CompilerMetadata<…>, gpu_push_kernel_, …)`), and reduced to its stem, so both spellings
+give one group. A kernel whose second argument is not a function (a `typeof(…)` in the
+signature, a bare name in the profiler's) is not a wrapper, whatever its name: it gets its stem,
+as does a wrapper whose name and signature hold no second argument. An Enzyme rule of
+your own that names its kernels otherwise is covered by adding them:
+`group = (n, s = "") -> kernel_group(n, s; wrappers = (KA_ENZYME_KERNELS..., "rev_active" => "rev"))`
+(the second argument is the signature, which [`kernel_times_by_kernel`](@ref) passes).
+"""
+function kernel_group(name::AbstractString, signature::AbstractString = ""; wrappers = KA_ENZYME_KERNELS)
+    stem = _julia_stem(name)
+    for (w, tag) in wrappers
+        w == stem || continue
+        f = isempty(signature) ? _second_parameter(name, '(', ')') : _second_parameter(signature, '{', '}')
+        f === nothing && return stem
+        f = strip(f)
+        if isempty(signature)
+            # the profiler prints a function argument as its bare name, `gpu_push_kernel_`; anything else (an array, a
+            # template) is an ordinary kernel that happens to be called `rev` or `fwd`
+            occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", f) || return stem
+        else
+            m = match(r"^typeof\((.+)\)$", f)          # `typeof(Mod.gpu_push_kernel!)`: a function, else not a wrapper
+            m === nothing && return stem
+            f = last(split(m.captures[1], '.'))
+        end
+        f = _julia_stem(replace(f, r"^var\"(.*)\"$" => s"\1"))
+        return isempty(f) ? stem : string(f, " [", tag, "]")
+    end
+    return stem
+end
+
+# A stem that is one spelling for the Julia name of a kernel (`#gpu_push_kernel!`, as KernelAbstractions' kernels
+# are recorded, or `var"#gpu_push_kernel!"`) and the profiler's (`gpu_push_kernel_(…)`).
+_julia_stem(name) = String(chopsuffix(kernel_name_stem(lstrip(strip(name), '#')), "!"))
+
+# The second of the comma-separated parameters inside the first `open … close` of `s`, at the
+# outermost level of every bracket kind; `nothing` when there is no such parameter. A C++
+# `operator<` in a parameter would unbalance the count; kernel arguments do not have one.
+function _second_parameter(s::AbstractString, open::Char, close::Char)
+    i = findfirst(==(open), s)
+    i === nothing && return nothing
+    depth, k, start = 0, 0, nextind(s, i)
+    for j in start:lastindex(s)
+        isvalid(s, j) || continue
+        c = s[j]
+        if depth == 0 && (c == ',' || c == close)
+            k += 1
+            k == 2 && return SubString(s, start, prevind(s, j))
+            c == close && return nothing
+            start = nextind(s, j)
+        elseif c in "<({["
+            depth += 1
+        elseif c in ">)}]"
+            depth -= 1
+        end
+    end
+    return nothing
 end
 
 # The name up to its parameter list: the first `(` outside template arguments that is not part of
@@ -170,13 +255,16 @@ function hw_counter_limiter(row::NamedTuple; kwargs...)
 end
 
 """
-    hw_counter_by_kernel(path; group = kernel_name_stem, top_stalls = 3, limiter = (;), kwargs...)
+    hw_counter_by_kernel(path; group = kernel_group, top_stalls = 3, limiter = (;), kwargs...)
     hw_counter_by_kernel(hcs::AbstractVector{HWCounters}; group, top_stalls, limiter)
 
 One row per kernel group of a multi-kernel collection (see [`hw_counter_kernels`](@ref), whose
 keywords `path` takes), ordered by profiled time, as a vector of named tuples (a Tables.jl
-table). `group` maps a full kernel name to its group; the default
-[`kernel_name_stem`](@ref) merges one kernel's launches across argument types. Columns:
+table). `group` maps a full kernel name to its group; the default [`kernel_group`](@ref)
+merges one kernel's launches across argument types, as [`kernel_name_stem`](@ref) does (the
+default of 0.9), and names the reverse and augmented-forward kernels of KernelAbstractions'
+Enzyme extension after the kernel they differentiate (`"push_kernel [rev]"`), where the stem
+alone puts every kernel's reverse pass in one group, `"rev"`. Columns:
 
 - `group`, `kernels` (the full names), `dispatches`;
 - `time_s`, the summed profiled duration, and `share`, its fraction of the total over the
@@ -194,11 +282,11 @@ run. A group without a duration on every dispatch has `time_s = missing` and unw
 and then every row's `share` is `missing` (the total is unknown). Stall ratios are weighted by
 duration, not by issued instructions, so a group's `top_stalls` ranks where its time went.
 """
-function hw_counter_by_kernel(path::AbstractString; group = kernel_name_stem, top_stalls::Integer = 3,
+function hw_counter_by_kernel(path::AbstractString; group = kernel_group, top_stalls::Integer = 3,
         limiter = (;), kwargs...)
     return hw_counter_by_kernel(hw_counter_kernels(path; kwargs...); group, top_stalls, limiter)
 end
-function hw_counter_by_kernel(hcs::AbstractVector{HWCounters}; group = kernel_name_stem,
+function hw_counter_by_kernel(hcs::AbstractVector{HWCounters}; group = kernel_group,
         top_stalls::Integer = 3, limiter = (;))
     top_stalls >= 0 || throw(ArgumentError("top_stalls must be non-negative"))
     groups = Dict{String, Vector{HWCounters}}()

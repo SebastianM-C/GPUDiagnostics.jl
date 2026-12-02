@@ -277,4 +277,34 @@ remeasure(m; space = m.space, sectors = m.sectors, local_sectors = m.local_secto
             @test c.launches == 2 && ismissing(c.dram_write_bytes) && c.dram_read_bytes == 2 * 4_196_864 && !haskey(diagnostics_dict(c), "caches_dram_write_bytes")
         end
     end
+
+    @testset "DRAM counters under the other spelling, and a preset metric the export lacks" begin
+        mktempdir() do dir
+            # gb20x chips (the RTX 50 series) export the DRAM bytes as dram__bytes_op_read / _op_write
+            text = read(cfx("probe_raw_sm90.csv"), String)
+            op = joinpath(dir, "op_ncu.csv")
+            write(op, replace(text, "dram__bytes_read." => "dram__bytes_op_read.", "dram__bytes_write." => "dram__bytes_op_write."))
+            prov = Dict("counter_set" => (:traffic, :caches))
+            hs = @test_logs hw_counter_kernels(op; provenance = prov)        # every preset metric has a value: no warning
+            h = only(h for h in hs if kernel_name_stem(h.kernel) == "cache_stream")
+            @test haskey(h, "dram__bytes_op_read.sum") && !haskey(h, "dram__bytes_read.sum")
+            c = cache_traffic(h)
+            @test c.dram_read_bytes == 4_196_864 && c.dram_write_bytes == 0
+            # neither name: the reader names the metrics the collection lacks, and the view has them missing
+            none = joinpath(dir, "none_ncu.csv")
+            write(none, replace(text, "dram__bytes_read." => "x__a.", "dram__bytes_write." => "x__b."))
+            msg = r"2 metric\(s\) of the `traffic\+caches` preset have no value in the collection: dram__bytes_read.sum, dram__bytes_write.sum"
+            hs = @test_logs (:warn, msg) hw_counter_kernels(none; provenance = prov)
+            @test_logs (:warn, msg) match_mode = :any hw_counters(none; provenance = prov, kernel = "cache_stream")
+            c = cache_traffic(only(h for h in hs if kernel_name_stem(h.kernel) == "cache_stream"))
+            @test ismissing(c.dram_read_bytes) && ismissing(c.dram_write_bytes)
+            # nothing profiled: the reader's error, not a warning that every metric is missing
+            empty = joinpath(dir, "empty_ncu.csv")
+            write(empty, join(readlines(cfx("probe_raw_sm90.csv"))[1:2], "\n") * "\n")
+            @test_logs (@test_throws ArgumentError hw_counter_kernels(empty; provenance = prov))
+            # without a preset in the provenance the reader does not know what was asked for
+            @test_logs hw_counter_kernels(none)
+            @test_logs hw_counter_kernels(none; provenance = Dict("counter_set" => "custom"))
+        end
+    end
 end

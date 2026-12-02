@@ -6,7 +6,8 @@
 #
 # The hardware-counter section runs `counter_probe.jl` under the vendor's collector when that tool
 # is found; it is skipped (not failed) otherwise. `GPUDIAGNOSTICS_COUNTER_TOOL=/path/to/ncu|rocprofv3`
-# locates a tool that is not on PATH; `GPUDIAGNOSTICS_COUNTER_DEVICE=N` qualifies the AMD counter
+# names the tool (by default it is looked for as `hw_counter_status` does, off PATH too), and the counter
+# sections skip when `hw_counter_permission` finds the collection refused; `GPUDIAGNOSTICS_COUNTER_DEVICE=N` qualifies the AMD counter
 # names (`SQ_WAVES:device=N`), mandatory when rocprofv3 also enumerates an integrated GPU. On RDNA
 # the performance level must be STABLE_STD first (see the hardware-counter guide), or the GRBM
 # cycle counters read zero and the section fails on purpose.
@@ -36,6 +37,22 @@ else
     const cross_target = "gfx942"
     const alt_cross_target = "gfx90a"      # when the device itself is gfx942 (an MI300X)
 end
+
+# Whether the counter sections collect: the collector must be found (`GPUDIAGNOSTICS_COUNTER_TOOL`, or what
+# hw_counter_status finds, off PATH included) and not refused. One that is found and refused (counters restricted to
+# admins) skips them; a check that could not tell (`missing`) runs them, so a collection that fails for another
+# reason still fails.
+const COUNTER_EXE = get(ENV, "GPUDIAGNOSTICS_COUNTER_TOOL", nothing)
+const COUNTER_ACCESS = let st = hw_counter_status(backend; executable = COUNTER_EXE)
+    if st.available
+        q = haskey(ENV, "GPUDIAGNOSTICS_COUNTER_DEVICE") ? ":device=" * ENV["GPUDIAGNOSTICS_COUNTER_DEVICE"] : ""
+        kw = VENDOR == "rocm" && !isempty(q) ? (; metrics = ["SQ_WAVES" * q]) : (;)
+        st = hw_counter_permission(backend; executable = COUNTER_EXE, kw...)
+    end
+    @info "hardware counters" st.executable st.permitted st.detail searched = st.searched
+    st
+end
+counters_refused() = COUNTER_ACCESS.permitted === false
 
 @kernel function gpudiag_probe_kernel!(out, @Const(x), n_iters)
     i = @index(Global, Linear)
@@ -321,8 +338,8 @@ const PRIVATE_READ_LINE = findfirst(l -> occursin("GPUDIAG_PRIVATE_" * "READ", l
         exe = get(ENV, "GPUDIAGNOSTICS_COUNTER_TOOL", nothing)
         st = hw_counter_status(backend; executable = exe)
         @test ismissing(st.permitted)
-        if !st.available
-            @info "hardware counters: collector not found, skipping the collection" tool = st.tool
+        if !st.available || counters_refused()
+            @info "hardware counters: collector not found or refused, skipping the collection" tool = st.tool COUNTER_ACCESS.detail
         else
             dir = mktempdir()
             name = "probe"

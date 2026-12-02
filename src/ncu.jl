@@ -8,6 +8,31 @@ or [`hw_counter_status`](@ref) when no CUDA runtime is loaded.
 struct NsightCompute <: HWCounterCollector end
 _counter_vendor(::NsightCompute) = :nvidia
 _counter_tool(::NsightCompute) = :ncu
+# Where Nsight Compute is looked for (see `hw_counter_status`): PATH, the CUDA toolkit, then the standalone installs,
+# newest version first. Installs of both kinds often stay off PATH (`/usr/local/cuda/bin` is not on it by default).
+function _executable_candidates(::NsightCompute)
+    out = ["ncu"]
+    for v in ("CUDA_HOME", "CUDA_PATH")
+        d = get(ENV, v, "")
+        isempty(d) || push!(out, joinpath(d, "bin", "ncu"))
+    end
+    push!(out, "/usr/local/cuda/bin/ncu")
+    append!(out, _ncu_versions("/opt/nvidia/nsight-compute"))
+    return unique!(out)
+end
+# The `ncu` of each `<root>/<version>/` (`2026.3.1`, also four parts, `2024.1.1.0`), newest version first; none
+# when the directory cannot be read. Windows installs (`Program Files`) are not searched: pass `executable` there.
+function _ncu_versions(root)
+    names = try
+        isdir(root) ? readdir(root) : String[]
+    catch e
+        e isa Base.IOError || rethrow()
+        String[]
+    end
+    version(d) = (p = tryparse.(Int, split(d, '.')); all(!isnothing, p) && length(p) >= 2 ? Tuple(p) : nothing)
+    vs = [(v, d) for (v, d) in ((version(d), d) for d in names) if v !== nothing]
+    return [joinpath(root, d, "ncu") for (_, d) in sort!(vs; by = first, rev = true)]
+end
 _collector_keywords(::NsightCompute) = (:launch_skip, :launch_count, :clock_control, :cache_control, :replay_mode,
     :target_processes, :section_set, :sections, :profile_from_start)
 # Whether the call collects ncu sections, which can stand in for a metric list.
@@ -134,6 +159,19 @@ const _NCU_CACHES = ["l1tex__t_sectors_pipe_lsu_mem_global_op_ld_lookup_hit.sum"
     "lts__t_sectors_srcunit_tex_op_atom.sum", "lts__t_sectors_srcunit_tex_op_red.sum",
     "dram__bytes_read.sum", "dram__bytes_write.sum"]
 
+# Metrics some chips name differently: the preset's name, and the names that stand for it elsewhere. Nsight Compute
+# leaves a metric the chip does not have out of the export without a message (2025.4.1 and 2026.3.1 on sm_120), so
+# the command asks for every spelling and the readers take the one that is there. From `ncu --query-metrics --chip`
+# (2026.3.1): tu102, ga100, ga102, ad102, gh100, gb100, gb102, gb110 and gb112 have dram__bytes_read / _write; gb202
+# to gb207 (RTX 50 series, RTX PRO Blackwell) and gr100 have dram__bytes_op_read / _op_write.
+const _NCU_SPELLINGS = Dict(
+    "dram__bytes_read.sum" => ["dram__bytes_op_read.sum"],
+    "dram__bytes_write.sum" => ["dram__bytes_op_write.sum"])
+_metric_spellings(::NsightCompute) = _NCU_SPELLINGS
+# The preset metrics that are not columns of the raw page: the per-instruction metrics of `:traffic` are on the
+# report's source page (`hw_counter_instructions`).
+_report_only_metrics(::NsightCompute) = _NCU_INSTRUCTION
+
 const _NCU_COUNTERS = Dict(
     :issue => ["gpu__time_duration.sum", "smsp__inst_executed.sum", "smsp__thread_inst_executed.sum"],
     :occupancy => ["gpu__time_duration.sum", "sm__warps_active.avg.pct_of_peak_sustained_active"],
@@ -236,7 +274,9 @@ const _NCU_PRESET_NOTES = Dict{Symbol, String}(
         "global and of local LSU loads that hit in L1 (l1tex__t_sectors_pipe_lsu_mem_{global,local}_op_ld_lookup_hit), the " *
         "32 B sectors the L2 received from the L1TEX unit for reads, writes, atomics and reductions " *
         "(lts__t_sectors_srcunit_tex_op_{read,write,atom,red}) and the bytes DRAM read and wrote while the launch ran " *
-        "(dram__bytes_read / _write; their sum equalled the :memory preset's dram__bytes in the launches compared). " *
+        "(dram__bytes_read / _write; their sum equalled the :memory preset's dram__bytes in the launches compared; " *
+        "the RTX 50 series and other gb20x chips name them dram__bytes_op_read / _op_write, which the command also asks " *
+        "for and cache_traffic reads in their place). " *
         "Collect it together with :traffic, set = (:traffic, :caches): the per-instruction page gives the sectors each " *
         "class requested, and cache_traffic holds the two pages against a model of one flow; a value outside it is " *
         "inconsistent with the model and does not tell why. Left out because, on kernels with known answers, they did " *

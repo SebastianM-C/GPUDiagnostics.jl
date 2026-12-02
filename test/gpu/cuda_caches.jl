@@ -29,9 +29,9 @@ _cache_pids() = Set{Int}(keys(NVML.compute_processes(_cache_device())))
 
     exe = get(ENV, "GPUDIAGNOSTICS_COUNTER_TOOL", nothing)
     st = hw_counter_status(backend; executable = exe)
-    if !st.available
-        @info "cache view: Nsight Compute not found, skipping the measured half"
-        @test_skip st.available
+    if !st.available || counters_refused()
+        @info "cache view: Nsight Compute not found or refused, skipping the measured half" COUNTER_ACCESS.detail
+        @test_skip st.available && !counters_refused()
     else
         pids = _cache_pids()
         visible = getpid() in pids                       # without this NVML cannot tell an idle device from a blind read

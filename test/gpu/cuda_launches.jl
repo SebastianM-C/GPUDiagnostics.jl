@@ -31,6 +31,13 @@ gpudiag_same_a(out) = (@inbounds out[threadIdx().x] = 1.0f0; nothing)
 gpudiag_same_b(out) = (@inbounds out[threadIdx().x] = 2.0f0; nothing)
 gpudiag_same_c(out) = (@inbounds out[threadIdx().x] = 3.0f0; nothing)
 gpudiag_empty() = nothing
+# The shape of KernelAbstractions' Enzyme kernels: a kernel `rev` whose first argument (after the context) is the
+# kernel function it stands for.
+gpudiag_pushed!(x) = 2.0f0 * x
+@kernel function rev(f, out)
+    I = @index(Global, Linear)
+    @inbounds out[I] = f(out[I])
+end
 struct GPUDiagTestError <: Exception end
 function gpudiag_spin(out, cycles)
     t0 = clock(UInt64)
@@ -566,8 +573,8 @@ gpudiag_allocs(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocate
         @test occursin("recording=recorded", plain)
         recorded_sizes = parse.(Int, split(match(r"block_sizes=([\d,]+)", plain)[1], ","))
         @test length(recorded_sizes) == 5
-        if !st.available
-            @info "Nsight Compute not found: cross-process block-size check skipped"
+        if !st.available || counters_refused()
+            @info "Nsight Compute not found or refused: cross-process block-size check skipped" COUNTER_ACCESS.detail
         else
             dir = mktempdir()
             cmd = hw_counter_command(backend, workload; set = :issue, dir, name = "launch_probe", executable = exe,
@@ -580,6 +587,38 @@ gpudiag_allocs(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocate
             profiled_sizes = [d.resources["workgroup_size"] for d in ds]
             @test profiled_sizes == recorded_sizes
             @info "block sizes: recorded unprofiled vs Nsight Compute" recorded_sizes profiled_sizes
+        end
+    end
+
+    @testset "per-group device time: a kernel that stands for another is grouped under it" begin
+        out = CUDA.ones(Float32, 4096)
+        x = CUDA.ones(Float32, 4096)
+        kt = kernel_times(backend) do
+            for _ in 1:3
+                rev(backend, 256)(gpudiag_pushed!, out; ndrange = length(out))
+                gpudiag_light!(backend, 256)(out, x; ndrange = length(out))
+            end
+            KernelAbstractions.synchronize(backend)
+        end
+        r = only(r for r in kt.rows if r.name in ("gpu_rev", "#gpu_rev"))    # CUDA.jl records it as `#gpu_rev`
+        @test occursin("typeof(gpudiag_pushed!)", r.signature)
+        g = kernel_times_by_kernel(kt)
+        @test only(x.launches for x in g if x.group == "gpudiag_pushed [rev]") == 3
+        @test only(x.launches for x in g if x.group == "gpudiag_light") == 3
+        # with every name apart, the reverse pass stays under its own name
+        @test only(x.launches for x in kernel_times_by_kernel(kt; group = (n, s) -> n) if x.group == r.name) == 3
+        @info "kernel_times_by_kernel" groups = [x.group for x in g] signature = r.signature
+    end
+
+    @testset "counter permission (skipped without Nsight Compute)" begin
+        # COUNTER_ACCESS (runtests.jl) is hw_counter_permission's answer for this box
+        if !COUNTER_ACCESS.available
+            @info "Nsight Compute not found: permission check skipped" searched = COUNTER_ACCESS.searched
+            @test_skip COUNTER_ACCESS.available
+        else
+            # allowed, or refused with the driver's reason; `missing` would be a run that failed for another reason
+            @test COUNTER_ACCESS.permitted === true ||
+                (COUNTER_ACCESS.permitted === false && occursin("ERR_NVGPUCTRPERM", COUNTER_ACCESS.detail))
         end
     end
 end

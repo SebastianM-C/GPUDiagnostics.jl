@@ -259,11 +259,13 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
     end
 
     @testset "commands and discovery" begin
-        for (collector, tool) in ((RocprofV3(), "rocprofv3"), (NsightCompute(), "ncu"))
+        # the ncu the command runs by default is the first of the search that exists, "ncu" when none does
+        ncu = GPUDiagnostics._default_executable(NsightCompute())
+        for (collector, tool, exe) in ((RocprofV3(), "rocprofv3", "rocprofv3"), (NsightCompute(), "ncu", ncu))
             backend = CounterTestBackend{typeof(collector)}()
             cmd = setenv(`julia run.jl`, ["TEST_KEY=2"]; dir = "/tmp")
             c = hw_counter_command(backend, cmd; dir = "out", name = "probe", timeout_s = nothing)
-            @test c.exec[1:3] == ["/usr/bin/env", "$PROFILER_ENV=$tool", tool]
+            @test c.exec[1:3] == ["/usr/bin/env", "$PROFILER_ENV=$tool", exe]
             @test hw_counter_command(collector, `true`; dir = "out", name = "probe").env === nothing   # ENV is not copied into the Cmd
             @test c.exec == hw_counter_command(collector, cmd; dir = "out", name = "probe", timeout_s = nothing).exec
             @test c.env == cmd.env && c.dir == cmd.dir
@@ -293,10 +295,64 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         call = hw_counter_command(NsightCompute(), cmd; dir = "out", name = "p", target_processes = :all, timeout_s = nothing)
         @test call.exec[findfirst(==("--target-processes"), call.exec) + 1] == "all"
         @test hw_counter_export_command("p.ncu-rep"; output = "p.csv").exec ==
-            ["ncu", "--import", "p.ncu-rep", "--csv", "--page", "raw", "--print-units", "base", "--log-file", "p.csv"]
+            [ncu, "--import", "p.ncu-rep", "--csv", "--page", "raw", "--print-units", "base", "--log-file", "p.csv"]
         @test !hw_counters_available(GPUDiagnostics.KA.CPU())
         st = hw_counter_status(NsightCompute(); executable = "gpudiag_no_such_profiler")
         @test !st.available && ismissing(st.permitted) && ismissing(st.executable)
+        @test st.searched == ["gpudiag_no_such_profiler"] && st.detail == ""
+        # 0.9's constructor
+        @test HWCounterAvailability(:ncu, missing, false, missing).searched == String[]
+        # compared by content, `missing` fields included, as the 0.9 struct was
+        st2 = hw_counter_status(NsightCompute(); executable = "gpudiag_no_such_profiler")
+        @test st == st2 && isequal(st, st2) && hash(st) == hash(st2) && length(Set([st, st2])) == 1
+        @test st != hw_counter_status(NsightCompute(); executable = "gpudiag_other_profiler")
+        @test_throws "chosen by the check" hw_counter_permission(CounterTestBackend{NsightCompute}(); dir = "x")
+        # without an executable: PATH, the CUDA toolkit, then the standalone installs, newest first
+        mktempdir() do d
+            for v in ("2025.4.1", "2026.3.1", "2025.10.0", "notes")
+                mkpath(joinpath(d, v))
+            end
+            cs = withenv("CUDA_HOME" => joinpath(d, "cuda"), "CUDA_PATH" => nothing) do
+                GPUDiagnostics._executable_candidates(NsightCompute())
+            end
+            @test cs[1:3] == ["ncu", joinpath(d, "cuda", "bin", "ncu"), "/usr/local/cuda/bin/ncu"]
+            mkpath(joinpath(d, "2024.1.1.0"))
+            vs = GPUDiagnostics._ncu_versions(d)
+            @test vs == [joinpath(d, v, "ncu") for v in ("2026.3.1", "2025.10.0", "2025.4.1", "2024.1.1.0")]
+            @test GPUDiagnostics._ncu_versions(joinpath(d, "absent")) == String[]
+            # one found off PATH is what the status reports and the command runs
+            exe = joinpath(d, "cuda", "bin", "ncu")
+            mkpath(dirname(exe)); write(exe, "#!/bin/sh\n"); chmod(exe, 0o755)
+            withenv("CUDA_HOME" => joinpath(d, "cuda"), "CUDA_PATH" => nothing, "PATH" => d) do
+                st = hw_counter_status(NsightCompute())
+                @test st.available && st.executable == exe && st.searched[1:2] == ["ncu", exe]
+                @test hw_counter_command(NsightCompute(), `true`; dir = "o", name = "p", timeout_s = nothing).exec[3] == exe
+                @test hw_counter_export_command("p.ncu-rep"; output = "p.csv").exec[1] == exe
+            end
+        end
+        # the permission check runs nothing for a backend without a collector
+        p = hw_counter_permission(GPUDiagnostics.KA.CPU())
+        @test p isa HWCounterAvailability && ismissing(p.permitted) && occursin("no counter collector", p.detail)
+        p = hw_counter_permission(CounterTestBackend{NsightCompute}(); executable = "gpudiag_no_such_profiler")
+        @test ismissing(p.permitted) && occursin("no ncu found", p.detail)
+        # what the collection gives decides it; a stand-in ncu writes to its --log-file what the real one would
+        if Sys.isunix()
+            mktempdir() do d
+                fake(body) = (exe = joinpath(d, "ncu_$(hash(body))"); write(exe, "#!/bin/sh\n" * body * "\n"); chmod(exe, 0o755); exe)
+                log_to = """while [ "\$1" != "--log-file" ]; do shift; done; log="\$2"; """
+                fixture = joinpath(@__DIR__, "fixtures", "ncu", "fp64_ncu.csv")
+                b = CounterTestBackend{NsightCompute}()
+                refused = fake(log_to * """echo '==ERROR== ERR_NVGPUCTRPERM - The user does not have permission' > "\$log"; exit 1""")
+                p = hw_counter_permission(b; executable = refused, timeout_s = nothing)
+                @test p.permitted === false && occursin("ERR_NVGPUCTRPERM", p.detail) && p.executable == refused
+                allowed = fake(log_to * """cp '$fixture' "\$log" """)
+                p = hw_counter_permission(b; executable = allowed, timeout_s = nothing)
+                @test p.permitted === true && occursin("collected", p.detail)
+                broken = fake("echo 'no GPU here' >&2; exit 3")
+                p = hw_counter_permission(b; executable = broken, timeout_s = nothing)
+                @test ismissing(p.permitted) && occursin("exit code 3", p.detail) && occursin("no GPU here", p.detail)
+            end
+        end
         @test hw_counters_available(RocprofV3()) == (Sys.which("rocprofv3") !== nothing)
         # A collector carrying a path (what the AMDGPU extension builds) uses it by default;
         # the executable keyword still wins.
@@ -394,8 +450,15 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         # several presets in one run: the union of their metrics, in the order given, each metric once
         both = unique([COUNTER_SETS[:nvidia][:traffic].metrics; COUNTER_SETS[:nvidia][:caches].metrics])
         @test length(both) < length(COUNTER_SETS[:nvidia][:traffic].metrics) + length(COUNTER_SETS[:nvidia][:caches].metrics)   # the duration is in both
-        @test after(exec(; set = (:traffic, :caches)), "--metrics") == join(both, ',') == after(exec(; set = [:traffic, :caches]), "--metrics")
-        @test after(exec(; set = :caches), "--metrics") == join(COUNTER_SETS[:nvidia][:caches].metrics, ',')     # one symbol as before
+        spelled(ms) = GPUDiagnostics._with_spellings(NsightCompute(), ms)
+        @test after(exec(; set = (:traffic, :caches)), "--metrics") == join(spelled(both), ',') == after(exec(; set = [:traffic, :caches]), "--metrics")
+        @test after(exec(; set = :caches), "--metrics") == join(spelled(COUNTER_SETS[:nvidia][:caches].metrics), ',')     # one symbol as before
+        # a metric some chips name otherwise is asked for under each name, next to the preset's; `metrics` is passed as given
+        m = split(after(exec(; set = :caches), "--metrics"), ',')
+        @test m[findfirst(==("dram__bytes_read.sum"), m) + 1] == "dram__bytes_op_read.sum"
+        @test m[findfirst(==("dram__bytes_write.sum"), m) + 1] == "dram__bytes_op_write.sum"
+        @test after(exec(; metrics = ["dram__bytes_read.sum"]), "--metrics") == "dram__bytes_read.sum"
+        @test "dram__bytes_op_read.sum" ∉ COUNTER_SETS[:nvidia][:caches].metrics      # the preset keeps one name
         @test after(exec(; set = (:caches,)), "--metrics") == after(exec(; set = :caches), "--metrics")
         for bad in ((:traffic, :nope), (:traffic, "caches"), (), Symbol[])
             @test_throws ArgumentError exec(; set = bad)
@@ -546,6 +609,29 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             @test kernel_name_stem("X::operator$op(int)") == "X::operator$op"
             @test kernel_name_stem("X::operator$op <(int)3>(int)") == "X::operator$op <(int)3>"   # demanglers put the space
         end
+        # kernels that differentiate another kernel: grouped by that kernel, from either spelling
+        rev_ncu = "rev(CompilerMetadata<DynamicSize, DynamicCheck, void, CartesianIndices<1, Tuple<OneTo<Int64>>>, NDLaunch<Int32>, void>, " *
+            "gpu_push_kernel_, ReverseModeSplit<1, 1, 1, 0, 0, _true__false_, FFIABI, 0, 0, 0>, CuDeviceArray<Float32, 1, 1>)"
+        @test kernel_group(rev_ncu) == "push_kernel [rev]"
+        @test kernel_group("gpu_rev", "Tuple{KernelAbstractions.CompilerMetadata{A, B}, typeof(Mod.gpu_push_kernel!), Val{1}}") == "push_kernel [rev]"
+        @test kernel_group("gpu_aug_fwd(CompilerMetadata<A, B>, gpu_push_kernel_, Val<1>)") == "push_kernel [aug]"
+        @test kernel_group("gpu_fwd", "Tuple{CompilerMetadata{A}, typeof(gpu_push_kernel!)}") == "push_kernel [fwd]"
+        @test kernel_group("gpu_push_kernel_(CompilerMetadata<A>, float *)") == "push_kernel" == kernel_group("gpu_push_kernel!", "Tuple{CompilerMetadata{A}, Int64}")
+        @test kernel_group("gpu_rev") == "rev" && kernel_group("gpu_rev(x)") == "rev"   # no second parameter: the stem
+        # as kernel_times rows name KernelAbstractions kernels (CUDA.jl, RTX 5090): a leading `#`, the kernel function unqualified
+        @test kernel_group("#gpu_rev", "Tuple{CompilerMetadata{A}, typeof(gpu_push_kernel!), CuDeviceVector{Float32, 1}}") == "push_kernel [rev]"
+        @test kernel_group("#gpu_push_kernel!", "Tuple{CompilerMetadata{A}, CuDeviceVector{Float32, 1}}") == "push_kernel"
+        @test kernel_group("#gpu_rev", "Tuple{CompilerMetadata{A}, typeof(Mod.var\"#gpu_push_kernel!\"), Int}") == "push_kernel [rev]"
+        @test kernel_group("rev_active(CompilerMetadata<A>, gpu_push_kernel_, Val<1>)") == "rev_active"
+        @test kernel_group("rev_active(CompilerMetadata<A>, gpu_push_kernel_, Val<1>)"; wrappers = (KA_ENZYME_KERNELS..., "rev_active" => "rev")) == "push_kernel [rev]"
+        # an ordinary kernel called `rev` or `fwd`: its second argument is not a function, so it keeps its stem
+        @test kernel_group("#gpu_rev!", "Tuple{CompilerMetadata{A}, CuDeviceVector{Float32, 1}, Int64}") == "rev"
+        @test kernel_group("gpu_fwd(CompilerMetadata<A>, CuDeviceArray<float, 1, 1>)") == "fwd"
+        @test kernel_group("gpu_fwd_(CompilerMetadata<A>, float *, int)") == "fwd"
+        @test kernel_group("gpu_rev(CompilerMetadata<A>, 3)") == "rev"
+        @test kernel_name_stem("gpu_rev(x)", "Tuple{Int}") == "rev"          # the signature is ignored
+        @test GPUDiagnostics._second_parameter("f(a<b, c>, g(h, i), j)", '(', ')') == " g(h, i)"
+        @test GPUDiagnostics._second_parameter("Tuple{A{B, C}}", '{', '}') === nothing
         @test kernel_name_stem("void apply_operator<(int)3>(float*)") == "void apply_operator<(int)3>"   # not an operator
         @test kernel_name_stem("apply_operator()") == "apply_operator" && kernel_name_stem("gpu_operator()") == "operator"
         @test kernel_name_stem("enable_if<(1<2), void>::type foo(int)") == "enable_if<(1<2), void>::type foo"
@@ -727,7 +813,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
 
         # the export command and the preset that collects these metrics
         @test hw_counter_source_command("a.ncu-rep"; output = "a.csv").exec ==
-            ["ncu", "--import", "a.ncu-rep", "--page", "source", "--print-source", "sass", "--csv", "--log-file", "a.csv"]
+            [GPUDiagnostics._default_executable(NsightCompute()), "--import", "a.ncu-rep", "--page", "source", "--print-source", "sass", "--csv", "--log-file", "a.csv"]
         mktempdir() do dir   # with `name`, the report is found in the collection's directory under either extension
             @test_throws ArgumentError hw_counter_source_command(dir; name = "step", output = "o.csv")
             touch(joinpath(dir, "step.ncu-repz"))

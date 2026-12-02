@@ -64,7 +64,7 @@ end
 RocprofV3() = RocprofV3(nothing)
 _counter_vendor(::RocprofV3) = :amd
 _counter_tool(::RocprofV3) = :rocprofv3
-_default_executable(c::RocprofV3) = something(c.executable, "rocprofv3")
+_executable_candidates(c::RocprofV3) = [something(c.executable, "rocprofv3")]
 _collector_keywords(::RocprofV3) = (:kernel_trace,)
 
 function _counter_command_args(::RocprofV3, exe, metrics; dir, name, kernel, kernel_trace::Bool = true)
