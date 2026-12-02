@@ -543,7 +543,10 @@ or counter CSV, or an NVIDIA raw CSV/directory. Detection must resolve exactly o
 use `vendor` and/or `name` to resolve ambiguity. `kernel` is a substring or regex selecting
 ONE full kernel name. Without it, exactly one user kernel must be present.
 
-`slots` is a positive scalar for all selected dispatches, or a vector aligned with them.
+`slots` is a positive scalar for all selected dispatches, a vector aligned with them, or
+`:threads`: each dispatch's launched work-items (`resources["grid_size"]`; `missing` where the
+collection does not record the launch geometry). A slot is whatever unit the per-slot columns
+should be per: the algorithmic work units of the launch, or with `:threads` the work-items.
 `device_overrides` maps native device IDs to dictionaries of known properties, e.g.
 `Dict(1 => Dict("n_xcd" => 8, "wave_size" => 64))`. Unknown properties stay missing.
 `required_metrics` optionally requires finite values of each listed counter on every
@@ -573,26 +576,29 @@ end
 hw_counters(v::Symbol, path::AbstractString; kwargs...) = hw_counters(path; vendor = v, kwargs...)
 
 """
-    hw_counter_kernels(path; vendor = nothing, name = nothing, kernel = nothing,
+    hw_counter_kernels(path; vendor = nothing, name = nothing, kernel = nothing, slots = nothing,
                        device_overrides = Dict(), provenance = Dict()) -> Vector{HWCounters}
 
 Parse a collection that profiled several kernels (a window of a whole step, a section-set
 run) into one [`HWCounters`](@ref) per full kernel name, in the order the kernels first
 appear. `kernel` (substring or regex) keeps only the matching names; without it every kernel
 but AMD's runtime blit kernels is kept. `vendor`, `name`, `device_overrides` and `provenance`
-are those of [`hw_counters`](@ref), the warning of a preset's missing metrics included; `slots`
-and `required_metrics` are not accepted (the first differs per kernel, and a metric can be absent
-for one kernel of a collection). Group and rank
+are those of [`hw_counters`](@ref), the warning of a preset's missing metrics included.
+`slots` is `nothing` (no per-slot columns) or `:threads` (each dispatch's launched work-items,
+including the padding to whole workgroups, so `fp32_flop_per_slot` is per work-item for every
+kernel);
+`required_metrics` is not accepted (a metric can be absent for one kernel of a collection).
+Group and rank
 the result with [`hw_counter_by_kernel`](@ref).
 """
 function hw_counter_kernels(path::AbstractString; vendor = nothing, name = nothing, kernel = nothing,
-        device_overrides = Dict(), provenance = Dict())
+        slots::Union{Nothing, Symbol} = nothing, device_overrides = Dict(), provenance = Dict())
     file, collector, dispatches, rows, units = _counter_collection(path; vendor, name, device_overrides)
     _warn_unreported(collector, file, provenance, dispatches, rows)
     ids = findall(d -> _kernel_matches(kernel, d.kernel), dispatches)
     isempty(ids) && throw(ArgumentError("kernel selection matched no dispatch (available: $(join(unique(d.kernel for d in dispatches), ", ")))"))
     return [_build_counters(collector, file, dispatches, rows, units, filter(i -> dispatches[i].kernel == k, ids), k;
-                slots = nothing, provenance, required_metrics = nothing)
+                slots, provenance, required_metrics = nothing)
             for k in unique(dispatches[i].kernel for i in ids)]
 end
 
@@ -724,8 +730,13 @@ function _select_dispatches(dispatches, kernel)
     end
     return ids, only(names)
 end
-function _counter_slots(slots, n)
+function _counter_slots(slots, ds::AbstractVector{HWDispatch})
+    n = length(ds)
     slots === nothing && return fill(missing, n)
+    if slots === :threads   # the launch's work-items, where the collection records them
+        return Union{Missing, Float64}[(g = get(d.resources, "grid_size", missing); g isa Real && g > 0 ? Float64(g) : missing) for d in ds]
+    end
+    slots isa Symbol && throw(ArgumentError("slots must be a number, a vector, nothing or :threads, not :$slots"))
     v = slots isa Real ? fill(slots, n) : collect(slots)
     length(v) == n || throw(ArgumentError("slots must align with the selected dispatches"))
     all(x -> x isa Real && isfinite(x) && x > 0, v) || throw(ArgumentError("slots must be positive and finite"))
@@ -737,7 +748,7 @@ function _with_slots(d::HWDispatch, slots)
 end
 function _build_counters(collector::HWCounterCollector, file, dispatches, rows, units, ids, name; slots, provenance, required_metrics)
     vendor = _counter_vendor(collector)
-    ds = [_with_slots(d, s) for (d, s) in zip(dispatches[ids], _counter_slots(slots, length(ids)))]
+    ds = [_with_slots(d, s) for (d, s) in zip(dispatches[ids], _counter_slots(slots, dispatches[ids]))]
     counters = sort!(unique(String[k for i in ids for k in keys(rows[i])]))
     values = Matrix{Union{Missing, Float64}}(missing, length(ids), length(counters))
     for (i, src) in enumerate(ids), (j, c) in enumerate(counters)

@@ -139,8 +139,11 @@ end
 # Stall reasons that are not stalls: the issuing cycle and a ready warp that lost the pick.
 const _NOT_STALLS = ("selected", "not_selected")
 
-# Time-weighted means of every derived column over the dispatches of `hcs`. The weights are the
-# profiled durations when every dispatch has one, else 1 (and `time_s` is missing).
+# Means of every derived column over the dispatches of `hcs`. A per-slot column is weighted by the
+# dispatch's slots, so the group's value is its total over its total slots (launches of different
+# sizes, or :threads); every other column by the profiled duration when every dispatch has one, else
+# 1 (and `time_s` is missing).
+_per_slot_column(k) = occursin("_per_slot", k)
 function _group_means(hcs)
     durations = [d.duration_s for h in hcs for d in h.dispatches]
     timed = !isempty(durations) && all(!ismissing, durations)
@@ -149,7 +152,8 @@ function _group_means(hcs)
     for h in hcs
         for (k, col) in hw_counter_derived(h), (i, v) in enumerate(col)
             ismissing(v) && continue
-            w = timed ? h.dispatches[i].duration_s : 1.0
+            w = _per_slot_column(k) ? h.dispatches[i].slots : timed ? h.dispatches[i].duration_s : 1.0
+            ismissing(w) && continue
             sums[k] = get(sums, k, 0.0) + w * v
             weights[k] = get(weights, k, 0.0) + w
         end
@@ -271,7 +275,10 @@ alone puts every kernel's reverse pass in one group, `"rev"`. Columns:
   kernels selected (AMD blit kernels and launches outside a `kernel` filter excluded);
 - one column per derived column of [`hw_counter_derived`](@ref) present in any group, as the
   mean over the group's dispatches weighted by their durations (`missing` where the group
-  lacks it);
+  lacks it); the per-slot columns (`fp32_flop_per_slot`, `insts_per_slot_*`, …) need `slots`
+  and are weighted by them instead, so a group's value is its total over its total slots;
+  `slots = :threads` makes them per work-item of each launch, and a dispatch without a recorded
+  launch size is left out of them (not out of `time_s`);
 - `top_stalls`, the `top_stalls` largest NVIDIA stall reasons as `reason => cycles per issued
   instruction` (`selected` and `not_selected` excluded), and `limiter`, `dominant`, `fraction`
   and `limiter_reason` from [`hw_counter_limiter`](@ref) with the `limiter` keywords. The AMD

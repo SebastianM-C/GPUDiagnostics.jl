@@ -84,16 +84,16 @@ developed is marked as such:
 
 | card | architecture | what ran |
 |---|---|---|
-| NVIDIA A100 PCIe 40 GB | sm_80 | hardware suite; swept peak probe (99 % of spec); sampler without GPM (Ampere). v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.3.1). v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes, and with the `caches` preset collected together with `traffic` |
-| NVIDIA H100 PCIe | sm_90 | hardware suite (also with the A100 in one process); probe, sampler, GPM |
+| NVIDIA A100 PCIe 40 GB | sm_80 | hardware suite; swept peak probe (99 % of spec); sampler without GPM (Ampere). v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.3.1). v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes, and with the `caches` preset collected together with `traffic`. The `fp32` metrics on known counts (Nsight Compute 2026.3.1) |
+| NVIDIA H100 PCIe | sm_90 | hardware suite (also with the A100 in one process); probe, sampler, GPM. The hardware suite with the `fp32` preset on known counts (Nsight Compute 2026.3.1) |
 | NVIDIA H100 NVL | sm_90 | v0.8.0: hardware suite with the `traffic` preset (Nsight Compute 2026.1.0); measured memory traffic of every kernel of a particle-in-cell step. v0.9.0: hardware suite with launch records, against Nsight Compute's block sizes, and with the `caches` preset collected together with `traffic` |
 | NVIDIA H100 SXM | sm_90 | probe, sampler, GPM; Nsight Compute counter presets (`fp64`, `issue`, `occupancy`, `memory`, `l2`) |
 | NVIDIA H200 SXM | sm_90 | probe, sampler, GPM |
 | NVIDIA B200 | sm_100 | probe, sampler, GPM |
-| NVIDIA B300 (Blackwell Ultra) | sm_103 | hardware suite; probe (1.20 TFLOP/s FP64, the datasheet figure); all ncu presets (ncu ≥ 2025.3) |
-| NVIDIA RTX 5090 | sm_120 | hardware suite; probe; all ncu presets |
+| NVIDIA B300 (Blackwell Ultra) | sm_103 | hardware suite; probe (1.20 TFLOP/s FP64, the datasheet figure); the ncu presets of v0.4.2 (ncu ≥ 2025.3) |
+| NVIDIA RTX 5090 | sm_120 | hardware suite; probe; all ncu presets (`fp32` on known counts with Nsight Compute 2026.3.1) |
 | NVIDIA RTX 4080 SUPER | sm_89 | hardware suite; probe. v0.8.0: hardware suite without its measured part (no Nsight Compute on that machine). v0.9.0: hardware suite with launch records |
-| AMD Instinct MI300X | gfx942 | rocprofv3 presets (`fp64`, `memory`, `issue`, `occupancy`, `l2`); `gpu_metrics` v1.6 / v1.9 decode and residencies; probe under the power cap |
+| AMD Instinct MI300X | gfx942 | rocprofv3 presets (`fp64`, `memory`, `issue`, `occupancy`, `l2`; the `fp32` counters on a known FMA count, rocprofv3 1.4.1); `gpu_metrics` v1.6 / v1.9 decode and residencies; probe under the power cap |
 | AMD Instinct MI350X | gfx950 | v0.8.0: hardware suite (static views, a two-counter collection); by hand, outside the suite: the five rocprofv3 presets collect (`amd_active_clock_GHz` reads too high there), scratch and spill cross-checks of the static memory view. v0.9.0: hardware suite with the suggested and predicted workgroup size (AMDGPU.jl 2.13.1, ROCm 10.2.1) |
 | AMD Radeon Pro W7900 | gfx1100 | hardware suite; `issue` and `occupancy` presets (the part has no FP64 / TA / TCP / TCC counters) |
 

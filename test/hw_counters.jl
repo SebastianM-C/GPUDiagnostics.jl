@@ -386,7 +386,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             "SQ_WAVES:device=0", "--output-format", "csv", "-d", "o", "-o", "p", "--", "true"]
         @test all(p -> p.passes == 1, values(COUNTER_SETS[:amd]))
         for v in (:amd, :nvidia)   # the notes are the per-preset reading guide, not boilerplate
-            notes = [COUNTER_SETS[v][k].notes for k in (:issue, :occupancy, :memory, :fp64, :l2)]
+            notes = [COUNTER_SETS[v][k].notes for k in (:issue, :occupancy, :memory, :fp64, :fp32, :l2)]
             @test all(n -> length(n) > 200, notes) && allunique(notes)
         end
         @test occursin("FOUR counters", COUNTER_SETS[:amd][:l2].notes) && occursin("per-WAVE", COUNTER_SETS[:amd][:issue].notes)
@@ -763,6 +763,49 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test first(h.dispatches).device["device__attribute_confidential_computing_mode"] == "No-CC"   # kept on the dispatch
         h.units["smsp__sass_thread_inst_executed_op_dfma_pred_on.sum"] = "Kinst"
         @test hw_counter_derived(h)["insts_per_slot_fp64_fma"] == [1000, 1000]
+    end
+
+    @testset "FP32 preset: known-count collections" begin
+        # NVIDIA, sm_120 (test/gpu/fp32_probe.jl): per thread 64 FFMA, 66 FADD, 64 FMUL (mix) and 128 FFMA, 1 FADD, 1 FMUL (pair)
+        f = joinpath(@__DIR__, "fixtures", "ncu", "fp32_ncu.csv")
+        prov = hw_counter_provenance(NsightCompute(); set = :fp32)
+        @test COUNTER_SETS[:nvidia][:fp32].passes == 3
+        mix, pair = (@test_logs(hw_counters(f; kernel = k, slots = 4096 * 16, provenance = prov)) for k in ("fp32_mix", "fp32_pair"))
+        @test Set(mix.counters) == Set(COUNTER_SETS[:nvidia][:fp32].metrics)   # the whole preset, nothing to warn about
+        dm, dp = hw_counter_derived(mix), hw_counter_derived(pair)
+        @test dm["insts_per_slot_fp32_fma"] == [64] && dm["insts_per_slot_fp32_add"] == [66] && dm["insts_per_slot_fp32_mul"] == [64]
+        @test dm["fp32_flop_per_slot"] == [2 * 64 + 66 + 64] && all(==(258), dp["fp32_flop_per_slot"])
+        @test all(==(128), dp["insts_per_slot_fp32_fma"]) && length(pair) == 3
+        @test all(v -> 0 < v < 1, dp["nvidia_fma_pipe_peak_fraction"]) && !haskey(dm, "fp64_flop_per_slot")
+        @test mix.provenance["passes"] == 3 && mix.provenance["counter_set"] == "fp32"
+        # AMD, gfx942: 32 FMAs per work-item, 4096 work-items; SQ_INSTS_* are per wave (× 64 / slots)
+        fx = joinpath(@__DIR__, "fixtures", "rocprof")
+        aprov = hw_counter_provenance(RocprofV3(); set = :fp32)
+        a = @test_logs hw_counters(fx; name = "fp32", slots = 4096, provenance = aprov)
+        @test Set(a.counters) == Set(COUNTER_SETS[:amd][:fp32].metrics)
+        da = hw_counter_derived(a)
+        @test all(==(32), da["insts_per_slot_fp32_fma"]) && all(==(0), da["insts_per_slot_fp32_add"]) && all(==(64), da["fp32_flop_per_slot"])
+        @test all(==(0), da["amd_insts_per_slot_valu_trans_f32"])
+        # the packed trap: two independent chains of 32 FMAs compiled to one v_pk_fma_f32 per iteration; the counter
+        # counts it once, so 64 FMAs of work read as 32
+        pk = hw_counters(fx; name = "fp32pk", kernel = "pk_two", slots = 4096)
+        @test all(==(32), hw_counter_derived(pk)["insts_per_slot_fp32_fma"])
+        @test occursin("PACKED instruction counts once", COUNTER_SETS[:amd][:fp32].notes)
+        # every kernel of a collection, per work-item: slots = :threads takes each launch's grid size
+        hs = hw_counter_kernels(f; slots = :threads, provenance = prov)
+        @test [d.slots for h in hs for d in h.dispatches] == fill(4096.0 * 16, 4)
+        @test all(h -> all(==(258), hw_counter_derived(h)["fp32_flop_per_slot"]), hs)
+        @test !haskey(hw_counter_derived(first(hw_counter_kernels(f))), "fp32_flop_per_slot")   # no slots, no per-slot columns
+        t = hw_counter_by_kernel(f; slots = :threads)
+        @test Set(r.group for r in t) == Set(["fp32_mix", "fp32_pair"]) && all(r -> r.fp32_flop_per_slot ≈ 258, t)
+        @test only(hw_counter_kernels(fx; name = "fp32", slots = :threads)).dispatches[1].slots == 4096
+        @test_throws "not :work_items" hw_counter_kernels(f; slots = :work_items)
+        @test hw_counters(f; kernel = "fp32_mix", slots = :threads).dispatches[1].slots == 65536
+        @test_throws TypeError hw_counter_kernels(f; slots = 4096)   # one number for every kernel: not accepted
+        # a group of launches of different sizes: per-slot columns are the group's total over its total slots
+        p = hw_counters(f; kernel = "fp32_pair", slots = [1000.0, 2000.0, 65536.0])
+        raw = p["smsp__sass_thread_inst_executed_op_ffma_pred_on.sum"]
+        @test only(hw_counter_by_kernel([p])).insts_per_slot_fp32_fma ≈ sum(raw) / (1000 + 2000 + 65536)
     end
 
     @testset "per-instruction counters: Nsight Compute's source page" begin
