@@ -384,9 +384,9 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             kernel = r"probe.*", kernel_trace = false, metrics = ["SQ_WAVES:device=0"], timeout_s = nothing)
         @test amd.exec[3:end] == ["rocprofv3", "--kernel-include-regex", "probe.*", "--pmc",
             "SQ_WAVES:device=0", "--output-format", "csv", "-d", "o", "-o", "p", "--", "true"]
-        @test all(p -> p.passes == 1, values(COUNTER_SETS[:amd]))
-        for v in (:amd, :nvidia)   # the notes are the per-preset reading guide, not boilerplate
-            notes = [COUNTER_SETS[v][k].notes for k in (:issue, :occupancy, :memory, :fp64, :fp32, :l2)]
+        @test all(p -> p.passes == 1, (v for (k, v) in COUNTER_SETS[:amd] if k !== :dram_read)) && ismissing(COUNTER_SETS[:amd][:dram_read].passes)
+        for (v, extra) in ((:amd, (:dram_read, :dram_write)), (:nvidia, (:dram,)))   # the notes are the per-preset reading guide
+            notes = [COUNTER_SETS[v][k].notes for k in (:issue, :occupancy, :memory, :fp64, :fp32, :l2, extra...)]
             @test all(n -> length(n) > 200, notes) && allunique(notes)
         end
         @test occursin("FOUR counters", COUNTER_SETS[:amd][:l2].notes) && occursin("per-WAVE", COUNTER_SETS[:amd][:issue].notes)
@@ -806,6 +806,72 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         p = hw_counters(f; kernel = "fp32_pair", slots = [1000.0, 2000.0, 65536.0])
         raw = p["smsp__sass_thread_inst_executed_op_ffma_pred_on.sum"]
         @test only(hw_counter_by_kernel([p])).insts_per_slot_fp32_fma ≈ sum(raw) / (1000 + 2000 + 65536)
+    end
+
+    @testset "DRAM bytes: :dram (NVIDIA), :dram_read / :dram_write (AMD)" begin
+        fx = joinpath(@__DIR__, "fixtures", "rocprof")
+        stem(h) = kernel_name_stem(h.kernel)
+        # AMD writes, MI300X, 2^26 Float32 (256 MiB) per array: rocprofv3's WRITE_SIZE formula, every write 64 B
+        # the collection lacks the preset's GRBM_GUI_ACTIVE (collected with three other counters), and says so
+        w = Dict(stem(h) => h for h in @test_logs((:warn, r"1 metric\(s\) of the `dram_write` preset have no value in the collection: GRBM_GUI_ACTIVE\."),
+            hw_counter_kernels(fx; name = "dramw", provenance = hw_counter_provenance(RocprofV3(); set = :dram_write))))
+        @test Set(keys(w)) == Set(["a_stream", "a_fill", "a_gather"]) && Set(COUNTER_SETS[:amd][:dram_write].metrics) ⊆ Set(w["a_stream"].counters) ∪ ["GRBM_GUI_ACTIVE"]
+        @test all(k -> all(==(2^28), hw_counter_derived(w[k])["dram_write_bytes"]), ("a_stream", "a_fill", "a_gather"))
+        # 32-byte writes are half the bytes: change two of the stream's 64-byte writes into 32-byte ones
+        mktempdir() do d
+            cp(joinpath(fx, "dramw_agent_info.csv"), joinpath(d, "dramw_agent_info.csv"))
+            lines = readlines(joinpath(fx, "dramw_counter_collection.csv"))
+            i = findfirst(l -> occursin("gpu_a_stream_", l) && occursin(",TCC_EA0_WRREQ_64B_sum,", l), lines)
+            lines[i] = replace(lines[i], "4194304.000000" => "4194302.000000")
+            write(joinpath(d, "dramw_counter_collection.csv"), join(lines, "\n") * "\n")
+            b = hw_counter_derived(only(filter(h -> stem(h) == "a_stream", hw_counter_kernels(d; name = "dramw"))))["dram_write_bytes"]
+            @test sort(b) == [2^28 - 64, 2^28]
+        end
+        # AMD reads: the collection has no TCC_BUBBLE_sum, so no read bytes; with a SYNTHETIC TCC_BUBBLE_sum equal to
+        # TCC_EA0_RDREQ_sum (every read a 128-byte one) the FETCH_SIZE formula gives the stream's 256 MiB
+        r = only(filter(h -> stem(h) == "a_stream", hw_counter_kernels(fx; name = "dramr")))
+        @test !haskey(hw_counter_derived(r), "dram_read_bytes")
+        mktempdir() do d
+            cp(joinpath(fx, "dramr_agent_info.csv"), joinpath(d, "dramr_agent_info.csv"))
+            lines = readlines(joinpath(fx, "dramr_counter_collection.csv"))
+            bubble = [replace(l, ",TCC_EA0_RDREQ_sum," => ",TCC_BUBBLE_sum,") for l in lines if occursin(",TCC_EA0_RDREQ_sum,", l)]
+            write(joinpath(d, "dramr_counter_collection.csv"), join([lines; bubble], "\n") * "\n")
+            hs = Dict(stem(h) => h for h in @test_logs((:warn, r"GRBM_GUI_ACTIVE\.") , hw_counter_kernels(d; name = "dramr",
+                provenance = hw_counter_provenance(RocprofV3(); set = :dram_read))))
+            @test all(v -> isapprox(v, 2^28; rtol = 1e-3), hw_counter_derived(hs["a_stream"])["dram_read_bytes"])
+            # half the requests 64-byte ones instead: 64 B fewer per changed request
+            h = hs["a_stream"]; req = h["TCC_EA0_RDREQ_sum"]
+            lines2 = [occursin(",TCC_BUBBLE_sum,", l) && occursin("gpu_a_stream_", l) ?
+                replace(l, r",([0-9.]+),(\d+),(\d+)$" => s -> (m = match(r",([0-9.]+),(\d+),(\d+)$", s);
+                    string(",", parse(Float64, m[1]) / 2, ",", m[2], ",", m[3]))) : l for l in [lines; bubble]]
+            write(joinpath(d, "dramr_counter_collection.csv"), join(lines2, "\n") * "\n")
+            h2 = only(filter(h -> stem(h) == "a_stream", hw_counter_kernels(d; name = "dramr")))
+            @test hw_counter_derived(h2)["dram_read_bytes"] ≈ 128 .* req ./ 2 .+ 64 .* req ./ 2
+        end
+        @test ismissing(COUNTER_SETS[:amd][:dram_read].passes) && COUNTER_SETS[:amd][:dram_write].passes == 1
+        @test !haskey(COUNTER_SETS[:amd], :dram) && !haskey(COUNTER_SETS[:nvidia], :dram_read)
+        # NVIDIA: dram__bytes_read / _write in bytes, or under the op_ spelling, or in scaled units
+        @test COUNTER_SETS[:nvidia][:dram].metrics == ["gpu__time_duration.sum", "dram__bytes_read.sum", "dram__bytes_write.sum"]
+        nf = joinpath(@__DIR__, "fixtures", "caches", "probe_raw_sm90.csv")
+        base = Dict(stem(h) => hw_counter_derived(h) for h in hw_counter_kernels(nf))
+        @test all(d -> all(!ismissing, d["dram_read_bytes"]), values(base))
+        mktempdir() do d
+            text = read(nf, String)
+            write(joinpath(d, "op_ncu.csv"), replace(text, "dram__bytes_read.sum" => "dram__bytes_op_read.sum",
+                "dram__bytes_write.sum" => "dram__bytes_op_write.sum"))
+            for h in hw_counter_kernels(joinpath(d, "op_ncu.csv"))
+                @test isequal(hw_counter_derived(h)["dram_read_bytes"], base[stem(h)]["dram_read_bytes"])
+            end
+        end
+        # an export in scaled units: a byte column read as Kbyte is scaled back
+        h = first(hw_counter_kernels(nf))
+        raw = Dict("dram__bytes_read.sum" => 2.5, "dram__bytes_write.sum" => 1.0)
+        d = GPUDiagnostics._nvidia_derived(raw, first(h.dispatches), Dict("dram__bytes_read.sum" => "Kbyte", "dram__bytes_write.sum" => "Mbyte"))
+        @test d["dram_read_bytes"] == 2500 && d["dram_write_bytes"] == 1e6
+        @test_throws ArgumentError GPUDiagnostics._nvidia_derived(raw, first(h.dispatches), Dict("dram__bytes_read.sum" => "Tbyte"))
+        # a present but empty preset-name column (another chip's rows) does not hide the op_ spelling's value
+        d2 = GPUDiagnostics._nvidia_derived(Dict("dram__bytes_read.sum" => missing, "dram__bytes_op_read.sum" => 7.0), first(h.dispatches), Dict())
+        @test d2["dram_read_bytes"] == 7
     end
 
     @testset "per-instruction counters: Nsight Compute's source page" begin

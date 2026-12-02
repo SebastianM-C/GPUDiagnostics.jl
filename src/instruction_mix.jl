@@ -53,7 +53,16 @@ Instruction classes of [`kernel_instruction_mix`](@ref) (vendor-neutral; the man
   Nonzero means the kernel's atomics take a generic pointer — an address-space-1 pointer removes
   the paths altogether. Not emitted for SASS (no block names; NVIDIA lowers generic atomics
   without such paths);
-- `fp32` — FP32 and FP16 arithmetic (FFMA/FADD/FMUL/MUFU.RCP/HFMA2 / `v_*_f32`, `v_*_f16`);
+- `fp32` — FP32 and FP16 arithmetic (FFMA/FADD/FMUL/MUFU.RCP/HFMA2 / `v_*_f32`, `v_*_f16`), except
+  the packed FP32 of `fp32_packed` (counted here until that class was added: a manifest written before
+  it has `v_pk_*_f32` in `fp32`);
+- `fp32_packed` — packed FP32 arithmetic, two FP32 operations per lane in one instruction: CDNA
+  `v_pk_fma_f32`, `v_pk_mul_f32`, `v_pk_add_f32`. `SQ_INSTS_VALU_FMA_F32` counts a `v_pk_fma_f32`
+  once (gfx942; how `_MUL_F32` / `_ADD_F32` count the other two was not measured), so a kernel with any
+  is where the `:fp32` preset's FLOP count can be a lower bound. No
+  NVIDIA instruction is classed here: two independent Float32 FMA chains compiled to plain FFMA on
+  sm_80, sm_90 and sm_120 and when cross-compiled for sm_100 and sm_103, so no paired FP32 mnemonic
+  has been seen to write a rule for (a session rule on `SASS_RULES` can add one);
 - `int` — vector integer / logic / move / select / compare (IMAD, IADD3, LOP3, SHF, ISETP,
   MOV, SEL, PRMT … / `v_add_co_u32`, `v_cndmask_b32`, `v_mov_b32`, `v_readlane_b32`,
   `v_accvgpr_*` …);
@@ -74,7 +83,7 @@ Instruction classes of [`kernel_instruction_mix`](@ref) (vendor-neutral; the man
   CS2R), shuffles/votes, and anything unrecognised (see the `opcodes` histogram of the report).
 """
 const MIX_CLASSES = (:fp64_fma, :fp64_add, :fp64_mul, :fp64_trans, :fp64_other, :fp64_packed,
-    :fp32, :int, :salu, :mem_load, :mem_store, :mem_atomic, :atomic_fallback, :smem, :lds, :control, :wait, :nop, :other)
+    :fp32, :fp32_packed, :int, :salu, :mem_load, :mem_store, :mem_atomic, :atomic_fallback, :smem, :lds, :control, :wait, :nop, :other)
 const FP64_CLASSES = (:fp64_fma, :fp64_add, :fp64_mul, :fp64_trans, :fp64_other, :fp64_packed)
 
 const MixCounts = NamedTuple{MIX_CLASSES, NTuple{length(MIX_CLASSES), Int}}
@@ -275,6 +284,7 @@ const AMD_RULES = Pair{Regex, Symbol}[
     r"^v_mul_f64$" => :fp64_mul,
     r"^v_(rcp|rsq|sqrt)_f64$" => :fp64_trans,
     r"^v_\w*f64" => :fp64_other,                          # v_cmp_*_f64, v_cvt_*, v_div_scale/fixup, v_ldexp, v_max, …
+    r"^v_pk_(fma|mul|add)_f32$" => :fp32_packed,
     r"^v_\w*_(f32|f16|bf16)(_|$)" => :fp32,
     r"^v_" => :int,                                       # VALU integer / logic / move / select / lane ops
     r"^s_(buffer_|scratch_)?load" => :smem,

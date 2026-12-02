@@ -42,3 +42,16 @@ iteration: the counter again reads 2048 (32 per slot for 64 FMAs of work) — a 
 once. Its collection has `SQ_INSTS_VALU` and no `TRANS_F32`; the blit kernel the runtime launched first
 was removed. Agent info: both CPU sockets and both GPUs of the VM; CPU names, PCI location, DRM minor,
 device / GPU / hive ids, capability and firmware fields are zeroed; process and thread ids are replaced.
+
+## `dramr_*`, `dramw_*` — gfx942 (MI300X VF), rocprofv3 1.4.1 / AMDGPU.jl 2.12's ROCm artifact
+
+Two collections of one known-answer workload over 2^26 Float32 (256 MiB per array), trimmed to three kernels
+of two launches each: `a_stream` (`out[i] = x[i]`: 256 MiB read, 256 MiB written), `a_fill` (written only)
+and `a_gather` (random reads over the array). `dramw` has `TCC_EA0_WRREQ_sum`, `_WRREQ_64B_sum`,
+`_WRREQ_DRAM_sum` and `TCC_WRITEBACK_sum`: the `:dram_write` preset's two counters plus two, in one pass;
+every write is a 64-byte one, so `dram_write_bytes` is 2^28 for the stream and the fill. `dramr` has
+`TCC_EA0_RDREQ_sum`, `_RDREQ_32B_sum`, `_RDREQ_DRAM_sum` and `TCC_MISS_sum`, without the `TCC_BUBBLE_sum`
+of `:dram_read`: read bytes are not derived from it, and the test adds a `TCC_BUBBLE_sum` row equal to
+`TCC_EA0_RDREQ_sum` (what a stream of 128-byte reads gives) to check the formula, which is labelled as
+synthetic there. `RDREQ × 128` is 256.0 MiB for the stream (0.03 % and 0.008 % over on its two launches).
+No `GRBM_GUI_ACTIVE`. Agent info as for `fp32_*` (the same VM); process and thread ids replaced.

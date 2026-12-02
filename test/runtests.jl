@@ -908,6 +908,8 @@ end
             "v_div_scale_f64" => :fp64_other, "v_div_fixup_f64" => :fp64_other, "v_ldexp_f64" => :fp64_other,
             "v_cmp_lt_f64_e64" => :fp64_other, "v_cvt_f64_i32_e32" => :fp64_other, "v_max_f64" => :fp64_other,
             "v_pk_fma_f64" => :fp64_packed, "v_pk_mul_f64" => :fp64_packed, "v_pk_add_f64" => :fp64_packed,
+            "v_pk_fma_f32" => :fp32_packed, "v_pk_mul_f32" => :fp32_packed, "v_pk_add_f32" => :fp32_packed,
+            "v_pk_fma_f16" => :fp32, "v_pk_mov_b32" => :int,
             "v_mul_f32_e32" => :fp32, "v_rcp_iflag_f32_e32" => :fp32, "v_cvt_f32_u32_e32" => :fp32, "v_fma_f16" => :fp32,
             "v_dual_mov_b32" => :int, "v_cndmask_b32_e64" => :int, "v_accvgpr_read_b32" => :int, "v_mov_b64_e32" => :int,
             "v_writelane_b32" => :int, "v_add_co_u32" => :int, "v_mad_u64_u32" => :int,
@@ -944,7 +946,7 @@ end
         for (op, cls) in sass_expect
             @test _classify(op, :nvidia) === (cls === :other && op == "XYZZY" ? :unclassified : cls)
         end
-        @test length(MIX_CLASSES) == 19 && all(c in MIX_CLASSES for c in FP64_CLASSES)
+        @test length(MIX_CLASSES) == 20 && all(c in MIX_CLASSES for c in FP64_CLASSES) && !(:fp32_packed in FP64_CLASSES)
         # the tables are ordered data: last rule is the catch-all, a pushfirst! override wins
         @test last(SASS_RULES)[2] === :unclassified && last(AMD_RULES)[2] === :unclassified
         @test all(r -> r isa Pair{Regex, Symbol}, SASS_RULES) && all(r -> r isa Pair{Regex, Symbol}, AMD_RULES)
