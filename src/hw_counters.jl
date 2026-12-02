@@ -615,6 +615,18 @@ function _counter_collection(path::AbstractString; vendor = nothing, name = noth
         # a file the profiler wrote without a counter table: the one passed, or the named collection's
         bare = [f for f in files if endswith(f, ".csv") && (isfile(path) || (name !== nothing && startswith(basename(f), name))) &&
             _counter_csv_vendor(f) === nothing]
+        # rocprofv3 writes its agent info and traces beside the counter table, and the agent info first: alone they
+        # mean the counter table was never written, not that one of them is a broken counter table
+        side = isfile(path) ? String[] : [f for f in files if occursin(_ROCPROF_SIDE_FILE, basename(f)) &&
+            (name === nothing || startswith(basename(f), name))]
+        filter!(f -> !(f in side), bare)
+        if isempty(bare) && !isempty(side)
+            stem = replace(basename(first(side)), _ROCPROF_SIDE_FILE => "")
+            throw(ArgumentError("no counter table at $path: it holds $(join(basename.(side), ", ")) but no " *
+                "$(stem)_counter_collection.csv (rocprofv3) or $(stem)_ncu.csv (Nsight Compute). rocprofv3 writes the " *
+                "agent info first, so the collection stopped before any counter row, or collected nothing that " *
+                "matched (a kernel filter, an unsupported counter); its own output says which"))
+        end
         for f in bare
             errors = collect(Iterators.take((strip(l) for l in eachline(f) if startswith(strip(l), "==ERROR==")), 3))
             isempty(errors) || throw(ArgumentError("$f has no counter table; the profiler reported: $(join(errors, " "))"))
@@ -631,6 +643,7 @@ function _counter_collection(path::AbstractString; vendor = nothing, name = noth
     return (file, (v === :amd ? _parse_rocprof(file; device_overrides) : _parse_ncu(file; device_overrides))...)
 end
 
+const _ROCPROF_SIDE_FILE = r"_(agent_info|[a-z_]*_trace|[a-z_]*_stats)\.csv$"
 _collection_name(file, v) = chopsuffix(chopsuffix(basename(file), v === :amd ? "_counter_collection.csv" : "_ncu.csv"), ".csv")
 # The header is the first line that is not an ncu `==PROF==` log line; anything else in the
 # directory (a kernel trace, agent info) is rejected after that one line, not after the whole file.
@@ -701,7 +714,14 @@ _kernel_matches(::Nothing, name) = !startswith(name, "__amd_rocclr_")
 function _select_dispatches(dispatches, kernel)
     ids = findall(d -> _kernel_matches(kernel, d.kernel), dispatches)
     names = unique(d.kernel for d in dispatches[ids])
-    length(names) == 1 || throw(ArgumentError("kernel selection matched $(length(names)) names; specify kernel (available: $(join(unique(d.kernel for d in dispatches), ", ")))"))
+    if length(names) != 1
+        avail = unique(d.kernel for d in dispatches)
+        list = join(first(avail, 8), ", ") * (length(avail) > 8 ? " and $(length(avail) - 8) more" : "")
+        throw(ArgumentError("kernel selection matched $(length(names)) names; this reader takes one kernel name, so pass " *
+            "`kernel` (a full name, or a Regex matching one; one function compiled for several argument types has one " *
+            "name per specialization). For every kernel of the collection use hw_counter_kernels (one result per name) " *
+            "or hw_counter_by_kernel (a table grouped by kernel). Names in the collection: $list"))
+    end
     return ids, only(names)
 end
 function _counter_slots(slots, n)

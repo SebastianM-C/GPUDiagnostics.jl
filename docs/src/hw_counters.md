@@ -392,8 +392,15 @@ already cost time (rocprofv3 1.1.0 on gfx942 unless stated):
    override). Note that AMD normalises by the
    **maximum** over dies while the CSV holds the **sum**, so `/ n_xcd` is the mean over dies: the
    same while every die is busy, below the maximum otherwise.
-4. **`amd_active_clock_GHz` is the mean active clock, not the engine clock.** Idle dies count
-   no cycles, so it is a lower bound and meaningless for sub-ms dispatches. It agreed with the
+4. **`amd_active_clock_GHz` is the mean active clock, not the engine clock, and only for long
+   dispatches.** Idle dies count no cycles, which pulls it down; the counter window, which is
+   longer than the dispatch, pushes it up. On the MI300X `GRBM_GUI_ACTIVE` exceeded clock ×
+   duration by a constant of about 117,000 cycles summed over the 8 dies (about 7 µs) per
+   dispatch, so one kernel launched with growing work read 7.0 GHz at 2.8 µs, 3.4 at 10.5 µs,
+   2.75 at 21 µs, 2.11 at 0.23 ms and 2.06 at 6.9 and 69 ms, against a top engine state of
+   2.1 GHz. Read it only for dispatches of a few hundred µs or more; a value above the engine
+   clock means a short dispatch, not a fast one. The `amd_*_busy` fractions divide by the same
+   cycles and are diluted the same way for short dispatches. For long ones it agreed with the
    amdgpu sysfs engine clock to 0.01 GHz on the MI300X (1.70 and 1.25 GHz). The MI300X is
    power-managed: the same kernel ran at 1.70 GHz at 7 waves/CU and 1.25 GHz at 14 waves/CU
    against the 750 W board cap, so a launch doing 1.8× the work per cycle finished only 1.27×
@@ -537,7 +544,7 @@ report the number of contributing observations.
 |---|---|
 | `insts_per_slot_fp64_fma/add/mul` | NVIDIA predicated-on thread instructions / slots; AMD wave instructions × wave size / slots (assumes full active waves; divergence can overestimate active-lane work). |
 | `fp64_flop_per_slot` | Twice FMA plus add and multiply counts; excludes transcendental seeds and matrix work. |
-| `amd_active_clock_GHz` | `GRBM_GUI_ACTIVE / n_xcd / duration_s / 1e9`; equals engine clock only while every die stays busy. |
+| `amd_active_clock_GHz` | `GRBM_GUI_ACTIVE / n_xcd / duration_s / 1e9`; equals engine clock only while every die stays busy, and reads high for dispatches shorter than a few hundred µs (the counter window is about 7 µs longer than the dispatch on the MI300X). |
 | `amd_elapsed_occupancy` | `sq_cycle_unit × SQ_WAVE_CYCLES / (GRBM_GUI_ACTIVE / n_xcd) / n_cu / max_waves_per_cu`; the unit is 4 on CDNA, 1 on RDNA. |
 | `nvidia_active_occupancy` | SM active-warp percentage of sustained peak over active cycles / 100. Its averaging window differs from AMD's estimate. |
 | `amd_l2_request_hit_rate` | TCC hits / (hits + misses). |
