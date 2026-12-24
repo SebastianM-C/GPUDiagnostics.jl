@@ -55,3 +55,12 @@ of `:dram_read`: read bytes are not derived from it, and the test adds a `TCC_BU
 `TCC_EA0_RDREQ_sum` (what a stream of 128-byte reads gives) to check the formula, which is labelled as
 synthetic there. `RDREQ × 128` is 256.0 MiB for the stream (0.03 % and 0.008 % over on its two launches).
 No `GRBM_GUI_ACTIVE`. Agent info as for `fp32_*` (the same VM); process and thread ids replaced.
+
+## `dramb_*` — gfx942 (MI300X VF), rocprofv3 of AMDGPU.jl 2.13.1's ROCm artifact
+
+The `:dram_read` preset itself, `TCC_BUBBLE_sum` included, in one pass: the first two of three launches of
+`d_stream` (`out[i] = x[i]`, 256 MiB read), `d_fill` (reads nothing) and `d_reread` (an 8 MiB table read 32
+times), each over 2^26 Float32. `dram_read_bytes` is 256.0, 0.01 and 33 to 34 MiB: the last is four times the
+table, because the counters see what each die's L2 requests, not what HBM delivers. Every read is a 128-byte one
+except 160 to 623 64-byte requests per launch. The agent info equals `dramr`'s once the ids are zeroed, so it is the
+same file; process and thread ids replaced.

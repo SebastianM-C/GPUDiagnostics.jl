@@ -244,7 +244,7 @@ end
 
 """
     hw_counter_command(backend, cmd; set = :issue, dir, name,
-                       metrics = nothing, timeout_s = 600, kill_after_s = 20, ...)
+                       metrics = nothing, env = (), timeout_s = 600, kill_after_s = 20, ...)
     hw_counter_command(collector::HWCounterCollector, cmd; kwargs...)
 
 Build a `Cmd` wrapping a workload in rocprofv3 or Nsight Compute. Nothing is run or written
@@ -252,7 +252,14 @@ by this function. The caller creates `dir` and runs the command. The working dir
 environment are preserved; an `env` prefix sets [`PROFILER_ENV`](@ref) for the collector and the
 workload (child processes inherit the marker whether or not ncu injects them; on Windows there is
 no `env` and no marker). A `cmd` built with `addenv` or `setenv` carries its whole environment, and
-so does the returned `Cmd`: printing it, as a failed `run` does, prints those variables. `set` names a preset of
+so does the returned `Cmd`: printing it, as a failed `run` does, prints those variables. To set a few
+variables use `env` instead, e.g. `env = ("JULIA_DEBUG" => "CUDA",)` (pairs, a `Dict` or a `NamedTuple`): they
+go into the `env` prefix next to the marker, for the collector and the workload, over an inherited
+variable of the same name, and nothing else of the environment enters the `Cmd`. They are part of the
+command line, so printing the `Cmd` or listing processes shows them: keep secrets in the inherited
+environment. (On Windows a non-empty `env` is an `ArgumentError`.)
+
+`set` names a preset of
 [`COUNTER_SETS`](@ref) (`:issue` when neither `set`, `metrics` nor ncu sections are given), or
 several as a tuple or vector, `set = (:traffic, :caches)`, collected in one run as the union of
 their metrics; a name the vendor has no preset for is an `ArgumentError`. One run of several presets
@@ -300,7 +307,7 @@ function hw_counter_command(b::Backend, cmd::Cmd; kwargs...)
     return hw_counter_command(backend_counter_collector(b), cmd; kwargs...)
 end
 function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{Nothing, Symbol, Tuple, AbstractVector} = nothing,
-        dir::AbstractString, name::AbstractString, metrics = nothing, executable = nothing,
+        dir::AbstractString, name::AbstractString, metrics = nothing, executable = nothing, env = (),
         timeout_s::Union{Nothing, Real} = 600, kill_after_s::Real = 20,
         kernel = nothing, kwargs...)
     vendor = _counter_vendor(collector)
@@ -329,7 +336,7 @@ function hw_counter_command(collector::HWCounterCollector, cmd::Cmd; set::Union{
     args = _counter_command_args(collector, exe, pmc; dir, name, kernel = filter, kwargs...)
     append!(args, cmd.exec)
     timeout_s === nothing || (args = ["timeout", "-k", string(kill_after_s), string(timeout_s), args...])
-    return Cmd(Cmd(_marked(args, collector)); env = cmd.env, dir = cmd.dir)
+    return Cmd(Cmd(_marked(args, collector; env = _env_assignments(env))); env = cmd.env, dir = cmd.dir)
 end
 """
     hw_counter_provenance(backend; set = :issue, metrics = nothing, kwargs...) -> Dict{String, Any}
@@ -351,7 +358,7 @@ It holds `counter_set` (the preset or presets, as [`hw_counter_command`](@ref) c
 absent when `metrics` overrides the presets or only ncu sections are collected) and, for Nsight
 Compute, `clock_control`, `cache_control` and `replay_mode`. Every keyword of
 [`hw_counter_command`](@ref) is accepted, and those that say nothing about the collection
-(`dir`, `name`, `executable`, `timeout_s`, `kill_after_s`, `kernel`, launch selection) are
+(`dir`, `name`, `executable`, `env`, `timeout_s`, `kill_after_s`, `kernel`, launch selection) are
 ignored, so one set of keywords serves both calls. Nothing is run, written or read. It is
 still the caller's statement: it describes the command these keywords build, not a collection
 that was made with other ones. The replay pass count is not here; the readers take it from the
@@ -362,7 +369,7 @@ function hw_counter_provenance(b::Backend; kwargs...)
     return hw_counter_provenance(backend_counter_collector(b); kwargs...)
 end
 function hw_counter_provenance(collector::HWCounterCollector; set::Union{Nothing, Symbol, Tuple, AbstractVector} = nothing,
-        metrics = nothing, dir = nothing, name = nothing, executable = nothing, timeout_s = nothing, kill_after_s = nothing,
+        metrics = nothing, dir = nothing, name = nothing, executable = nothing, env = (), timeout_s = nothing, kill_after_s = nothing,
         kernel = nothing, kwargs...)
     bad = [k for k in keys(kwargs) if !(k in _collector_keywords(collector))]
     isempty(bad) || throw(ArgumentError("$(nameof(typeof(collector))) does not accept the keyword(s) $(join(bad, ", ")); it accepts $(join(_collector_keywords(collector), ", "))"))
@@ -402,11 +409,32 @@ end
 
 # The marker lets the workload (and `peak_flops_probe`) know it runs under a counter collector. Set through
 # `env`, not `addenv`: that would copy all of ENV into the Cmd, which prints it (secrets included) on failure.
-function _marked(args, collector; windows::Bool = Sys.iswindows())
-    windows && return args   # no `env` there; `profiler_attached` still looks for the Nsight variables
+function _marked(args, collector; env::Vector{String} = String[], windows::Bool = Sys.iswindows())
+    if windows   # no `env` there; `profiler_attached` still looks for the Nsight variables
+        isempty(env) || throw(ArgumentError("the `env` keyword needs the `env` utility, which Windows does not have; set the variables in the calling process"))
+        return args
+    end
     # `env` reads every leading operand with a `=` as an assignment, and has no way to say otherwise.
     occursin('=', first(args)) && throw(ArgumentError("the collector's path contains `=`: $(first(args)); use another path, or a finite `timeout_s`"))
-    return ["/usr/bin/env", PROFILER_ENV * "=" * String(_counter_tool(collector)), args...]
+    return ["/usr/bin/env", PROFILER_ENV * "=" * String(_counter_tool(collector)), env..., args...]
+end
+
+# The `env` keyword as `NAME=value` operands of the `env` utility. It reads a leading `-` as an option and
+# splits at the first `=`, so such names cannot be passed.
+function _env_assignments(env)
+    vars = env isa Pair ? (env,) : env isa Union{NamedTuple, AbstractDict} ? pairs(env) : env
+    out = String[]
+    for var in vars
+        var isa Pair || throw(ArgumentError("env must hold `name => value` pairs, got $(typeof(var))"))
+        name, value = String(first(var)), last(var)
+        (isempty(name) || startswith(name, '-') || occursin(r"[=\0]", name)) &&
+            throw(ArgumentError("invalid environment variable name $(repr(name))"))
+        name == PROFILER_ENV && throw(ArgumentError("$PROFILER_ENV is set by hw_counter_command itself"))
+        value isa Union{AbstractString, Symbol, Real} ||
+            throw(ArgumentError("the value of environment variable $name must be a string or a number, got $(typeof(value))"))
+        push!(out, name * "=" * string(value))
+    end
+    return out
 end
 
 """

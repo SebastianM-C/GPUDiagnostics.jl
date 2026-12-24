@@ -279,6 +279,27 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
         @test_throws ArgumentError hw_counter_command(NsightCompute(), `true`; dir = "out", name = "probe", executable = "/a=b/ncu", timeout_s = nothing)
         @test hw_counter_command(NsightCompute(), `true`; dir = "out", name = "probe", executable = "/a=b/ncu").exec[7] == "/a=b/ncu"
         @test GPUDiagnostics._marked(["ncu", "x"], NsightCompute(); windows = true) == ["ncu", "x"]
+        # `env`: only the named variables enter the command, next to the marker, and the workload sees them
+        build(env; kw...) = hw_counter_command(NsightCompute(), `true`; dir = "out", name = "probe", timeout_s = nothing, env, kw...)
+        for env in (["A" => "1 2", "B" => 3], (; A = "1 2", B = 3), ("A" => "1 2", "B" => 3))
+            c = build(env)
+            @test c.exec[1:5] == ["/usr/bin/env", "$PROFILER_ENV=ncu", "A=1 2", "B=3", ncu] && c.env === nothing
+        end
+        @test build("A" => "x=y").exec[3] == "A=x=y" && build(Dict("A" => "1")).exec[3] == "A=1" && build(()).exec[3] == ncu
+        for env in ("A=B" => "1", "" => "1", "-u" => "1", PROFILER_ENV => "x", "A" => nothing, "A" => missing, ["A=1"])
+            @test_throws ArgumentError build(env)
+        end
+        @test_throws ArgumentError GPUDiagnostics._marked(["ncu"], NsightCompute(); env = ["A=1"], windows = true)
+        @test hw_counter_provenance(NsightCompute(); set = :fp64, env = ("A" => "1",)) == hw_counter_provenance(NsightCompute(); set = :fp64)
+        if Sys.islinux()   # run it, with a collector that only runs the workload; `env` wins over the inherited value
+            mktempdir() do d
+                exe = joinpath(d, "ncu"); write(exe, "#!/bin/sh\nwhile [ \"\$1\" != -- ]; do shift; done; shift; exec \"\$@\"\n"); chmod(exe, 0o755)
+                work = `sh -c 'echo "$GPUDIAG_A,$GPUDIAG_B"'`
+                withenv("GPUDIAG_A" => "old", "GPUDIAG_B" => "kept") do
+                    @test readchomp(hw_counter_command(NsightCompute(), work; dir = d, name = "p", executable = exe, env = ("GPUDIAG_A" => "a b",))) == "a b,kept"
+                end
+            end
+        end
         c = hw_counter_command(RocprofV3(), `julia run.jl`; set = :occupancy, dir = "out", name = "probe")
         @test c.exec[3:8] == ["timeout", "-k", "20", "600", "rocprofv3", "--kernel-trace"]
         @test c.exec[10:17] == COUNTER_SETS[:amd][:occupancy].metrics
@@ -384,7 +405,7 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             kernel = r"probe.*", kernel_trace = false, metrics = ["SQ_WAVES:device=0"], timeout_s = nothing)
         @test amd.exec[3:end] == ["rocprofv3", "--kernel-include-regex", "probe.*", "--pmc",
             "SQ_WAVES:device=0", "--output-format", "csv", "-d", "o", "-o", "p", "--", "true"]
-        @test all(p -> p.passes == 1, (v for (k, v) in COUNTER_SETS[:amd] if k !== :dram_read)) && ismissing(COUNTER_SETS[:amd][:dram_read].passes)
+        @test all(p -> p.passes == 1, values(COUNTER_SETS[:amd]))
         for (v, extra) in ((:amd, (:dram_read, :dram_write)), (:nvidia, (:dram,)))   # the notes are the per-preset reading guide
             notes = [COUNTER_SETS[v][k].notes for k in (:issue, :occupancy, :memory, :fp64, :fp32, :l2, extra...)]
             @test all(n -> length(n) > 200, notes) && allunique(notes)
@@ -848,7 +869,12 @@ _finished(ts...) = timedwait(() -> all(istaskdone, ts), 20) === :ok && all(!ista
             h2 = only(filter(h -> stem(h) == "a_stream", hw_counter_kernels(d; name = "dramr")))
             @test hw_counter_derived(h2)["dram_read_bytes"] ≈ 128 .* req ./ 2 .+ 64 .* req ./ 2
         end
-        @test ismissing(COUNTER_SETS[:amd][:dram_read].passes) && COUNTER_SETS[:amd][:dram_write].passes == 1
+        # the preset as collected, TCC_BUBBLE_sum included: nothing missing, so no warning
+        rb = Dict(stem(h) => hw_counter_derived(h)["dram_read_bytes"] ./ 2^20 for h in @test_logs(hw_counter_kernels(fx;
+            name = "dramb", provenance = hw_counter_provenance(RocprofV3(); set = :dram_read))))
+        @test Set(keys(rb)) == Set(["d_stream", "d_fill", "d_reread"]) && all(v -> length(v) == 2, values(rb))
+        @test all(v -> isapprox(v, 256; rtol = 1e-3), rb["d_stream"]) && all(<(0.02), rb["d_fill"])
+        @test all(v -> 33 < v < 35, rb["d_reread"])   # an 8 MiB table: what left L2, not the size of the data
         @test !haskey(COUNTER_SETS[:amd], :dram) && !haskey(COUNTER_SETS[:nvidia], :dram_read)
         # NVIDIA: dram__bytes_read / _write in bytes, or under the op_ spelling, or in scaled units
         @test COUNTER_SETS[:nvidia][:dram].metrics == ["gpu__time_duration.sum", "dram__bytes_read.sum", "dram__bytes_write.sum"]

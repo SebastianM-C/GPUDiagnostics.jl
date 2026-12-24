@@ -342,8 +342,7 @@ waiting on data. Each value is a [`CounterSet`](@ref) whose
 `notes` say what the preset answers, how its raw values must be read (which counters are
 per-wave, per-thread, event counts or quad-cycles) and the trap specific to it — read them
 before interpreting a collection. AMD sets are validated on gfx942 with rocprofv3 1.1.0,
-ROCm 7.2.4 (`:fp32` and `:dram_write` with rocprofv3 1.4.1), and each fits one pass there, except `:dram_read`, which has
-not been run (its pass count is `missing`); the L2 set is at the TCC block's four-counter
+ROCm 7.2.4 (`:fp32`, `:dram_read` and `:dram_write` with newer versions, see `validated_on`), and each fits one pass there; the L2 set is at the TCC block's four-counter
 capacity, and exceeding a block's capacity aborts rocprofv3 and hangs the workload (hence
 `timeout -k` in [`hw_counter_command`](@ref)). NVIDIA presets were collected on sm_120 with ncu
 2025.4.1, `:stalls`, `:limiter` and `:fp32` with 2026.3.1 on sm_80 and sm_120 (see `validated_on`, whose first
@@ -352,7 +351,7 @@ workloads or other GPUs. Raw custom `metrics` remain available. Unsupported metr
 errors from the collector, never silently replaced with different measurements.
 """
 const COUNTER_SETS = Dict(
-    :amd => Dict(k => CounterSet(copy(_AMD_COUNTERS[v]), get(_AMD_VALIDATED, k, ["gfx942 / rocprofv3 1.1.0 / ROCm 7.2.4"]), k === :dram_read ? missing : 1,
+    :amd => Dict(k => CounterSet(copy(_AMD_COUNTERS[v]), get(_AMD_VALIDATED, k, ["gfx942 / rocprofv3 1.1.0 / ROCm 7.2.4"]), 1,
         _AMD_PRESET_NOTES[k]) for (k, v) in
         (:issue => :sq_issue, :occupancy => :sq_waves, :memory => :l1_pipe, :fp64 => :fp64, :fp32 => :fp32, :l2 => :l2,
             :dram_read => :dram_read, :dram_write => :dram_write)),

@@ -94,9 +94,9 @@ const _AMD_COUNTERS = Dict{Symbol, Vector{String}}(
 const _AMD_VALIDATED = Dict(
     :fp32 => ["gfx942 / rocprofv3 1.4.1 / AMDGPU.jl's ROCm artifact, a Float32 kernel with a known FMA count (FMA exact; " *
         "ADD from one add per work-item; MUL not checked against a known count)"],
-    :dram_read => ["not run: TCC_BUBBLE_sum has not been collected. On gfx942 (rocprofv3 1.4.1) TCC_EA0_RDREQ_sum × 128 B " *
-        "matched a stream's 256 MiB of reads with TCC_EA0_RDREQ_32B_sum 0, which this formula gives if every read is a " *
-        "128-byte TCC_BUBBLE request"],
+    :dram_read => ["gfx942 / rocprofv3 of AMDGPU.jl 2.13.1's ROCm artifact, known-answer kernels, three launches each: 256 MiB " *
+        "read by a stream gave 256.01 to 256.04 MiB, a fill that reads nothing 0.01 MiB; only a few hundred reads per launch " *
+        "were 64-byte ones and none 32-byte, so those two terms are not checked"],
     :dram_write => ["gfx942 / rocprofv3 1.4.1 / AMDGPU.jl's ROCm artifact, known-answer kernels: its two TCC counters in " *
         "one group of four with TCC_EA0_WRREQ_DRAM_sum and TCC_WRITEBACK_sum; 256 MiB written by a stream and by a " *
         "fill gave exactly 256 MiB"],
@@ -137,13 +137,14 @@ const _AMD_PRESET_NOTES = Dict{Symbol, String}(
         "counts packed instructions. So fp32_flop_per_slot is a lower bound, exact only when the kernel has no " *
         "v_pk_*_f32: kernel_instruction_mix(…).counts.fp32_packed is their static count. On gfx942 a 32-FMA-per-work-item kernel read " *
         "exactly 32 FMA per slot. One pass on gfx942.",
-    :dram_read => "Bytes the L2 read from memory (EA): TCC_BUBBLE_sum (128-byte requests), TCC_EA0_RDREQ_sum (all) and " *
+    :dram_read => "Bytes the L2 requested from memory (EA): TCC_BUBBLE_sum (128-byte requests), TCC_EA0_RDREQ_sum (all) and " *
         "TCC_EA0_RDREQ_32B_sum plus GRBM_GUI_ACTIVE → dram_read_bytes = 128·BUBBLE + 64·(RDREQ − BUBBLE − RDREQ_32B) + " *
         "32·RDREQ_32B, rocprofv3's own FETCH_SIZE formula (gfx942 counter list) in bytes. It counts every EA read, so " *
         "on a GPU that reads host or peer memory it is more than HBM. The reads and writes need five TCC counters " *
         "together, one more than gfx942's TCC block collects in a pass, hence :dram_read and :dram_write (NVIDIA has " *
-        "both in :dram). Not run: TCC_BUBBLE_sum has not been collected yet; on gfx942 TCC_EA0_RDREQ_sum × 128 matched " *
-        "a stream's 256 MiB of reads (RDREQ_32B 0), what this formula gives when every read is a 128-byte one.",
+        "both in :dram). It is traffic that left L2, NOT bytes read from HBM or the size of the data: a kernel that read an 8 MiB " *
+        "table 32 times gave 33 to 34 MiB on gfx942, whose dies each have their own L2 and can fetch the same line again, and " *
+        "whose Infinity Cache sits between L2 and HBM and is not in these counters. A stream of 256 MiB gave 256.0 MiB. One pass on gfx942.",
     :dram_write => "Bytes the L2 wrote to memory (EA): TCC_EA0_WRREQ_sum (all) and TCC_EA0_WRREQ_64B_sum plus " *
         "GRBM_GUI_ACTIVE → dram_write_bytes = 64·WRREQ_64B + 32·(WRREQ − WRREQ_64B), rocprofv3's own WRITE_SIZE formula " *
         "in bytes. Every EA write, host and peer ones included. On gfx942 a stream and a fill that each wrote 256 MiB " *
