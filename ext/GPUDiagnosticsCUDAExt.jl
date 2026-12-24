@@ -370,6 +370,11 @@ function _cupti_layout(CUPTI::Module)
 end
 
 const _BUFFER_BYTES = 4 << 20    # one activity buffer: 16 912 kernel records of 248 B (CUDA 13.4)
+# What is allocated for it. CUDA.jl 6.6's completion callback writes a trailer behind the 8 MiB of its own
+# buffers, at a fixed offset, into any buffer CUPTI hands it: also one of a recording's, when a
+# `CUDA.@profile` inside the block registered that callback meanwhile.
+const _BUFFER_ALLOC = isdefined(CUDA, :CUPTI) && isdefined(CUDA.CUPTI, :buffer_size) && isdefined(CUDA.CUPTI, :trailer_size) ?
+    max(_BUFFER_BYTES, CUDA.CUPTI.buffer_size + CUDA.CUPTI.trailer_size) : _BUFFER_BYTES
 const _MAX_BUFFERS = 4096
 const _CHUNK = 1 << 16           # launch-callback entries per chunk, 16 B each
 const _MAX_CHUNKS = 4096
@@ -448,7 +453,7 @@ _hand_out_buffer(::Nothing) = C_NULL
 function _hand_out_buffer(r::_Recording)
     r.accepting[] || return C_NULL
     i = Threads.atomic_add!(r.nbuffers, 1) + 1
-    p = i <= length(r.buffers) ? Libc.malloc(_BUFFER_BYTES) : C_NULL
+    p = i <= length(r.buffers) ? Libc.malloc(_BUFFER_ALLOC) : C_NULL
     if p == C_NULL
         Threads.atomic_add!(r.refused, 1)
     else
@@ -577,11 +582,24 @@ function GD.backend_kernel_function(k::RecordedKernel)
 end
 
 # The CUDA.jl internals the recording reads. A missing one makes it step aside, not run unguarded.
-const _CUPTI_NAMES = (:libcupti, :can_profile, :activity_config, :activity_lock, :callback_lock, :ActivityConfig,
+const _CUPTI_NAMES = (:libcupti, :can_profile, :activity_lock, :callback_lock, :ActivityConfig,
     :process, :CUPTIError, :cuptiSubscribe, :cuptiEnableCallback, :cuptiUnsubscribe, :cuptiActivityRegisterCallbacks,
     :cuptiActivityEnable, :cuptiActivityDisable, :cuptiActivityFlushAll, :cuptiActivityGetNumDroppedRecords, :cuptiGetTimestamp)
 const _CORE_NAMES = (:unchecked_cuFuncGetName, :CUDA_SUCCESS, :isvalid, :isactive, :CuPrimaryContext, :current_context, :context)
-const _ACTIVITY_CONFIG_FIELDS = (:activity_kinds, :available_buffers, :active_buffers, :results)
+
+# How `CUPTI.process` takes the buffers: `:tuples` up to CUDA.jl 6.5, `:buffers` since 6.6, or `nothing`
+# when it is neither.
+function _results_layout(CUPTI::Module)
+    fields = fieldnames(CUPTI.ActivityConfig)
+    fields == (:activity_kinds, :available_buffers, :active_buffers, :results) && return :tuples
+    fields == (:activity_kinds, :results) && isdefined(CUPTI, :BufferMemory) && isdefined(CUPTI, :ActivityBuffer) &&
+        fieldnames(CUPTI.ActivityBuffer) == (:ctx, :stream_id, :data, :valid_size) && _BUFFER_ALLOC > _BUFFER_BYTES && return :buffers
+    return nothing
+end
+# Whether CUDA.jl traces activity itself: 6.5 keeps the configuration in use, 6.6 only holds the lock, which
+# an outer recording of this package holds too (that one is refused as `:nested`, further on)
+_cuda_tracing(CUPTI::Module) =
+    isdefined(CUPTI, :activity_config) ? CUPTI.activity_config[] !== nothing : islocked(CUPTI.activity_lock) && !_BUSY[]
 
 function _launch_guard()
     _POISON[] === nothing || return (:teardown_failed, _POISON[])
@@ -595,10 +613,10 @@ function _launch_guard()
     for name in _CORE_NAMES
         isdefined(_CC, name) || return (:cupti_unavailable, "CUDA.jl's CUDACore has no `$name`, which the recording reads")
     end
-    fieldnames(CUPTI.ActivityConfig) == _ACTIVITY_CONFIG_FIELDS ||
+    _results_layout(CUPTI) === nothing &&
         return (:cupti_unavailable, "CUDA.jl's CUPTI.ActivityConfig has other fields than the recording reads")
     CUPTI.can_profile() || return (:cupti_unavailable, "CUPTI.can_profile() is false: no profiling access on this system")
-    CUPTI.activity_config[] === nothing ||
+    _cuda_tracing(CUPTI) &&
         return (:cupti_in_use, "CUDA.jl's own CUPTI tracing is active (CUDA.@profile or CUPTI.enable!)")
     islocked(CUPTI.callback_lock) &&
         return (:cupti_in_use, "CUDA.jl's CUPTI callback subscriber is active (CUDA.code_sass or CUDA.@device_code_sass)")
@@ -777,9 +795,14 @@ end
 # The kernel records of the buffers this recording allocated, through CUDA.jl's reader
 # (`CUPTI.process` picks the record struct of the CUDA runtime in use).
 function _records(r::_Recording, CUPTI::Module)
-    results = Any[(C_NULL, UInt32(0), Ptr{UInt8}(r.done[i]), Csize_t(_BUFFER_BYTES), Csize_t(r.done_bytes[i])) for i in _completed(r)]
     kind = CUPTI.CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL
-    cfg = CUPTI.ActivityConfig([kind], Vector{UInt8}[], Vector{UInt8}[], results)
+    cfg = if _results_layout(CUPTI) === :tuples
+        results = Any[(C_NULL, UInt32(0), Ptr{UInt8}(r.done[i]), Csize_t(_BUFFER_BYTES), Csize_t(r.done_bytes[i])) for i in _completed(r)]
+        CUPTI.ActivityConfig([kind], Vector{UInt8}[], Vector{UInt8}[], results)
+    else       # wrapped without ownership: `_free!` frees them
+        CUPTI.ActivityConfig([kind], [CUPTI.ActivityBuffer(C_NULL, UInt32(0),
+            unsafe_wrap(CUPTI.BufferMemory, Ptr{UInt8}(r.done[i]), _BUFFER_BYTES; own = false), Int(r.done_bytes[i])) for i in _completed(r)])
+    end
     out = GD._RecordRow[]
     CUPTI.process(cfg) do _, _, rec
         rec.kind == kind || return

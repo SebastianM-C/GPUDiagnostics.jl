@@ -83,10 +83,10 @@ integers, an empty dimension, a dimension that does not fit an `Int`), also next
 
 The prediction replays non-exported functions of KernelAbstractions' launch path and of the vendor
 package's tuning, so it is made only with the exact released versions it was checked against:
-KernelAbstractions 0.10.7, 0.10.8 and 0.10.9, with CUDA.jl 6.5.1 or AMDGPU.jl 2.12.0 or 2.13.1 (no
+KernelAbstractions 0.10.7, 0.10.8 and 0.10.9, with CUDA.jl 6.5.1 or 6.6.0, or AMDGPU.jl 2.12.0 or 2.13.1 (no
 prerelease and no other patch release; `GPUDiagnostics._prediction_checked`, which each vendor extension
 calls with its package's version). What ran: 0.10.9 with CUDA.jl 6.5.1, where the hardware suite
-asserts the prediction equal to the recorded launch for the 76 cases above; 0.10.9 with AMDGPU.jl 2.13.1
+asserts the prediction equal to the recorded launch for the 76 cases above; 0.10.9 with CUDA.jl 6.6.0 on an RTX A4000, with the same assertions; 0.10.9 with AMDGPU.jl 2.13.1
 on an MI350X, where the ROCm section of the suite asserts it equal to the launched workgroup for eight
 shapes; 0.10.7 with AMDGPU.jl 2.12.0 on the same card model, where the investigation below (a script, not
 this code) matched the same rule. 0.10.8 has the same launch files and was not run. With another version, or on a backend without a prediction, the
@@ -143,7 +143,7 @@ or a kernel object built before the block with `@cuda launch = false` and called
 handle after `f`, when it may no longer be loaded. The join relies on CUPTI giving a kernel record the
 correlation id of its launch call with only the kernel activity enabled: the hardware suite checks it
 on the stack named here (CUDA.jl 6.5.1 with the CUDA 13.4 runtime and its CUPTI 2026.3.1, on the three
-cards of this page), and the name check guards it.
+cards of this page) and on an RTX A4000 with CUDA.jl 6.6.0 (CUDA 13.5, CUPTI 2026.4.1), and the name check guards it.
 
 The recording is process-wide. Launches that other tasks make while `f` runs are in it, attributed to
 the recorded kernel they launched when `f` looked that kernel up, otherwise listed in `unmatched`; the
