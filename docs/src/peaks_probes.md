@@ -43,7 +43,8 @@ the denominator for a scalar kernel.
 ```julia
 measure_launch_overhead(backend)   # LaunchOverhead: device / enqueue / round-trip µs per launch, queue depth
 host_snapshot(backend)             # Julia + BLAS threads vs host cores AND the cgroup quota, memory limits,
-                                   # OS kernel, driver / runtime / vendor package versions, warnings as data
+                                   # OS kernel, driver / runtime / vendor package versions, warnings as data;
+                                   # the machine's name only with hostname = true
 first_launch_s(timer)              # the JIT-carrying first launch per device; launch_times(timer; skip_first = true)
 ```
 

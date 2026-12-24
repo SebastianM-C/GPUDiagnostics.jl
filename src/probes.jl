@@ -104,7 +104,8 @@ backend_versions(::Backend) = (;)
 Result of [`host_snapshot`](@ref): what the run happened on, for comparing manifests written
 months apart and for the host-side traps no device counter shows.
 
-- `julia`, `julia_threads`, `blas_threads`, `os`, `kernel` (OS kernel release), `hostname`;
+- `julia`, `julia_threads`, `blas_threads`, `os`, `kernel` (OS kernel release);
+- `hostname` — `missing` unless asked for with `host_snapshot(backend; hostname = true)`;
 - `cpu_threads` (what Julia sees) and `cpu_quota` (the cgroup CPU quota in cores, `missing`
   when unlimited or not on Linux) — a pod sees the node's cores while the cgroup grants a
   fraction;
@@ -126,7 +127,7 @@ struct HostSnapshot
     memory_limit_B::Union{Missing, Int}
     os::String
     kernel::String
-    hostname::String
+    hostname::Union{Missing, String}
     backend::String
     gpu_driver::Union{Missing, String}
     gpu_runtime::Union{Missing, String}
@@ -185,13 +186,16 @@ end
 _module_version(name) = something(_read_or_nothing("/sys/module/$name/version"), missing)
 
 """
-    host_snapshot(backend = nothing) -> HostSnapshot
+    host_snapshot(backend = nothing; hostname = false) -> HostSnapshot
 
 Snapshot of the host and software the run happens on (see [`HostSnapshot`](@ref)); the vendor
 version strings are filled in when a `backend` is given and its extension implements
 [`backend_versions`](@ref). Warnings are returned as data, never logged.
+
+The machine's name is left out by default, because the snapshot is meant to be stored in manifests
+that may be committed or published; `hostname = true` records it.
 """
-function host_snapshot(backend::Union{Nothing, Backend} = nothing)
+function host_snapshot(backend::Union{Nothing, Backend} = nothing; hostname::Bool = false)
     blas = try Int(LinearAlgebra.BLAS.get_num_threads()) catch; missing end
     quota = _cgroup_cpu_quota()
     vv = backend === nothing ? (;) : backend_versions(backend)
@@ -211,7 +215,7 @@ function host_snapshot(backend::Union{Nothing, Backend} = nothing)
     end
     kern = something(_read_or_nothing("/proc/sys/kernel/osrelease"), string(Sys.KERNEL))
     return HostSnapshot(string(VERSION), nt, blas, Sys.CPU_THREADS, quota, Int(Sys.total_memory()), Int(Sys.free_memory()),
-        _cgroup_memory_limit(), string(Sys.KERNEL), kern, gethostname(),
+        _cgroup_memory_limit(), string(Sys.KERNEL), kern, hostname ? gethostname() : missing,
         backend === nothing ? "" : _backend_name(backend),
         haskey(vv, :driver) ? string(vv.driver) : missing, haskey(vv, :runtime) ? string(vv.runtime) : missing, modver,
         haskey(vv, :package) ? string(vv.package) : missing, pkgs, warnings)
@@ -229,11 +233,11 @@ function diagnostics_dict(h::HostSnapshot; prefix::AbstractString = "")
     isempty(h.warnings) || _put!(d, prefix, :warnings, join(h.warnings, "; "))
     return d
 end
-Base.show(io::IO, h::HostSnapshot) = print(io, "HostSnapshot(", h.hostname, ": Julia ", h.julia, ", ", h.julia_threads, " threads on ",
+Base.show(io::IO, h::HostSnapshot) = print(io, "HostSnapshot(", ismissing(h.hostname) ? "" : h.hostname * ": ", "Julia ", h.julia, ", ", h.julia_threads, " threads on ",
     h.cpu_threads, " CPUs", ismissing(h.cpu_quota) ? "" : " (quota $(round(h.cpu_quota; digits = 1)))",
     isempty(h.backend) ? "" : ", $(h.backend)", isempty(h.warnings) ? "" : ", $(length(h.warnings)) warning(s)", ")")
 function Base.show(io::IO, ::MIME"text/plain", h::HostSnapshot)
-    println(io, "HostSnapshot: ", h.hostname, " (", h.os, " ", h.kernel, ")")
+    println(io, "HostSnapshot: ", ismissing(h.hostname) ? "" : h.hostname * ", ", h.os, " ", h.kernel)
     rows = (
         "julia" => h.julia, "julia_threads" => h.julia_threads, "blas_threads" => _fmt_missing(h.blas_threads),
         "cpu_threads" => h.cpu_threads, "cpu_quota" => ismissing(h.cpu_quota) ? "— (unlimited)" : string(round(h.cpu_quota; digits = 2)),

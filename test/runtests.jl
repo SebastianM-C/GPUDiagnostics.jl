@@ -1717,6 +1717,12 @@ end
         @test h isa HostSnapshot && h.julia == string(VERSION) && h.julia_threads == Threads.nthreads() && h.cpu_threads == Sys.CPU_THREADS
         @test h.memory_total_B > h.memory_available_B > 0 && h.backend == "" && ismissing(h.gpu_driver)
         @test h.packages["KernelAbstractions"] == string(pkgversion(KA)) && haskey(h.packages, "GPUDiagnostics")
+        # the machine's name goes into manifests only when asked for
+        @test ismissing(h.hostname) && !haskey(diagnostics_dict(h; prefix = "host_"), "host_hostname")
+        @test !occursin(gethostname(), sprint(show, h)) && !occursin(gethostname(), sprint(show, MIME"text/plain"(), h))
+        hn = host_snapshot(; hostname = true)
+        @test hn.hostname == gethostname() == diagnostics_dict(hn; prefix = "host_")["host_hostname"]
+        @test startswith(sprint(show, hn), "HostSnapshot($(gethostname()): Julia ") && startswith(sprint(show, h), "HostSnapshot(Julia ")
         hc = host_snapshot(CPU())
         @test hc.backend == "CPU" && ismissing(hc.gpu_runtime)   # no vendor: backend_versions is empty
         struct FakeVersionsGPU <: Backend end

@@ -54,7 +54,9 @@ does not introduce a global default; the backend argument determines the collect
 NVIDIA launch-skip/count are collector options; omit them for AMD and bound its workloads
 in the script itself. Other collector-specific keywords belong only to that collector.
 `hw_counter_command` executes nothing and creates no directories. It preserves the
-workload's environment and working directory; relative output paths resolve there.
+workload's environment and working directory; relative output paths resolve there. To set a
+variable for the run, pass `env = ("NAME" => "value",)` rather than a `cmd` built with `addenv`,
+which carries the whole environment and prints it, secrets included, when the run fails.
 
 When preparing an external workload without loading a GPU runtime, select the collector
 explicitly with `hw_counter_command(NsightCompute(), cmd; ...)` or
@@ -239,7 +241,7 @@ tool is not found; `GPUDIAGNOSTICS_COUNTER_TOOL` points at one outside `PATH` an
 | `:fp64` | FMA / ADD / MUL / TRANS F64 per wave → `fp64_flop_per_slot` against the algorithmic count | DFMA / DADD / DMUL per thread → `fp64_flop_per_slot` |
 | `:fp32` | FMA / ADD / MUL / TRANS F32 per wave → `fp32_flop_per_slot`, a lower bound when the kernel has packed `v_pk_*_f32` (counted once) | FFMA / FADD / FMUL per thread → `fp32_flop_per_slot`, and the FMA pipe's fraction of peak → `nvidia_fma_pipe_peak_fraction` |
 | `:l2` | TCC hits / misses, fabric and HBM reads → does the working set live in L2 or HBM | hits over all L2 sector lookups, of every source and operation → `nvidia_l2_sector_hit_rate`; in measured runs write lookups were reported as hits, so it is not a read hit rate (item 9 of [Reading the counters](@ref)) |
-| `:dram` (NVIDIA), `:dram_read` / `:dram_write` (AMD) | rocprofv3's FETCH_SIZE and WRITE_SIZE formulas over the TCC→memory request counters → `dram_read_bytes`, `dram_write_bytes`; two presets because both need five TCC counters, one more than a pass collects on gfx942 (`:dram_read` not yet run) | DRAM bytes read and written → `dram_read_bytes`, `dram_write_bytes` (one replay pass on sm_120) |
+| `:dram` (NVIDIA), `:dram_read` / `:dram_write` (AMD) | rocprofv3's FETCH_SIZE and WRITE_SIZE formulas over the TCC→memory request counters → `dram_read_bytes`, `dram_write_bytes`; two presets because both need five TCC counters, one more than a pass collects on gfx942 (`:dram_read` is what left L2, which can be several times what a kernel's data occupies: see its notes) | DRAM bytes read and written → `dram_read_bytes`, `dram_write_bytes` (one replay pass on sm_120) |
 | `:stalls` | — (no per-reason counters; `:occupancy` splits waiting on data from waiting on the arbiter) | cycles per issued instruction spent in each warp stall reason → `nvidia_stall_<reason>` |
 | `:limiter` | — | speed of light (SM, memory, DRAM throughput as fractions of peak), achieved and theoretical occupancy, and the stalls → `hw_counter_limiter` |
 | `:traffic` | — | per instruction: executed count, run-time address space, sectors addressed against ideal, local sectors, samples; and the kernel-level spill, local and global counters their sums are held against → `hw_counter_instructions`, [`memory_traffic`](@ref) |
@@ -564,7 +566,7 @@ report the number of contributing observations.
 | `nvidia_l2_sector_hit_rate` | L2 sector lookup hits over all L2 sector lookups, of every source and operation, / 100; in measured runs write lookups were reported as hits and the value exceeded 1, unexplained (item 9 of [Reading the counters](@ref)); not the share of reads L2 served; sectors and requests are distinct denominators. |
 | `nvidia_fp64_pipe_peak_fraction` | FP64 pipe percentage of sustained peak over active cycles / 100; not a portable fraction of wall time issuing FP64. |
 | `nvidia_fma_pipe_peak_fraction` | The same for the FMA pipe (`:fp32`), which also runs FP32 compares, conversions and integer multiply-adds. |
-| `dram_read_bytes`, `dram_write_bytes` | What memory read and wrote while the dispatch ran, in bytes, on both vendors (NVIDIA `:dram`, also `:caches`; AMD `:dram_read` / `:dram_write`, rocprofv3's FETCH_SIZE and WRITE_SIZE formulas, which count every request the L2 sent to memory, host and peer memory included). With the duration, the achieved bandwidth; with `fp32_flop_per_slot` or `fp64_flop_per_slot` × slots, the arithmetic intensity. |
+| `dram_read_bytes`, `dram_write_bytes` | What memory read and wrote while the dispatch ran, in bytes, on both vendors (NVIDIA `:dram`, also `:caches`; AMD `:dram_read` / `:dram_write`, rocprofv3's FETCH_SIZE and WRITE_SIZE formulas, which count every request the L2 sent to memory, host and peer memory included: L2 traffic, not measured HBM traffic). With the duration, the achieved bandwidth; with `fp32_flop_per_slot` or `fp64_flop_per_slot` × slots, the arithmetic intensity. |
 
 AMD issue, wait, residency and unit-busy estimates keep `amd_` names. The formulas retain
 the SQ wave-cycle unit and the die / engine dimensions AMD's own derived metrics use. Native
