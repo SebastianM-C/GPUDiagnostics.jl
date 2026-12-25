@@ -95,7 +95,7 @@ several calls, or when there are none.
 The recording holds CUDA.jl's CUPTI lock while `f` runs: a `CUDA.@profile` inside `f` is not supported,
 and an `f` that waits for another task that calls `CUDA.@profile` never finishes (that task waits
 for the lock). A `CUDA.@profile` on the same task inside `f` takes the recording's buffer, which then
-stays allocated (4 MiB each time); see [`compiled_kernels`](@ref).
+stays allocated (4 MiB each time, with CUDA.jl 6.5); see [`compiled_kernels`](@ref).
 """
 function kernel_times(f, backend::KA.Backend; pattern::Union{Regex, AbstractString, Nothing} = nothing)
     _require(backend, :kernel_inventory, :kernel_times)

@@ -270,11 +270,12 @@ gpudiag_allocs(f::F, args::Vararg{Any, N}) where {F, N} = (f(args...); @allocate
         # recording ends (an f that waited for it would never finish). The signal: the other task is in the
         # lock's queue of waiters.
         activity_lock = CUDA.CUPTI.activity_lock
+        waiters = (hasfield(typeof(activity_lock), :lock) ? activity_lock.lock : activity_lock).cond_wait     # wrapped since CUDA.jl 6.6
         local other, queued, done_inside
         ck = only(compiled_kernels(backend; launches = true) do
             launch()
             other = Threads.@spawn CUDA.@profile launch()
-            queued = timedwait(() -> !isempty(activity_lock.cond_wait.waitq), 60.0; pollint = 0.01)
+            queued = timedwait(() -> !isempty(waiters.waitq), 60.0; pollint = 0.01)
             done_inside = istaskdone(other)
         end)
         res = fetch(other)

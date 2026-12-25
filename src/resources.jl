@@ -258,7 +258,7 @@ registered (CUPTI cannot remove them; without a recording they hand out no buffe
 can lose its records also after the call returned. CUDA.jl registers its own callbacks each time it
 traces. The recording holds CUDA.jl's CUPTI lock for its extent, and a `CUDA.@profile` inside `f` is
 not supported: on the same task it runs and takes the recording's buffer (the recording is then
-`:buffers_unreturned`, and that 4 MiB buffer stays allocated, each time this happens); on another
+`:buffers_unreturned`, and with CUDA.jl 6.5 that 4 MiB buffer stays allocated, each time this happens); on another
 task it waits until the recording ends, so an `f` that waits for such a task never finishes. A later
 recording is not affected. `CUDA.@metrics` or `CUDA.@sample` inside `f` throw. A failed stop leaves
 the buffers allocated, and every later recording in the process steps aside (`:teardown_failed`). Its
@@ -380,7 +380,7 @@ of dimensions, or another launch mode), or that KernelAbstractions refuses (a ke
 dimension that does not fit an `Int`), also next to `block_size`. A static workgroup size wins over it.
 The prediction replays non-exported functions of KernelAbstractions' launch path and of the vendor
 package's tuning, so it is made only with the exact released versions it was checked against:
-KernelAbstractions 0.10.7, 0.10.8 or 0.10.9, with CUDA.jl 6.5.1 or AMDGPU.jl 2.12.0 or 2.13.1
+KernelAbstractions 0.10.7, 0.10.8 or 0.10.9, with CUDA.jl 6.5.1 or 6.6.0, or AMDGPU.jl 2.12.0 or 2.13.1
 (`GPUDiagnostics._prediction_checked`; see the resource report docs for what ran with which). With
 another version, or on a backend without it, the `ndrange` is not used and a warning says so.
 
@@ -454,7 +454,7 @@ backend_predicted_block_size(::KA.Backend, ck, ndrange) = nothing
 
 # The versions the prediction below is made with, an exact set of released versions of
 # KernelAbstractions and of the vendor package that holds the tuning function (CUDA.jl 6.5.1 pins
-# CUDACore 6.5.1, where `CUDAKernels.launch_threads` lives). What ran: 0.10.9 with CUDA.jl 6.5.1,
+# CUDACore 6.5.1, where `CUDAKernels.launch_threads` lives). What ran: 0.10.9 with CUDA.jl 6.5.1 and 6.6.0,
 # where the hardware suite holds this code against recorded launches, and with AMDGPU.jl 2.13.1 on an
 # MI350X, where it holds it against the launched workgroup; 0.10.7 with AMDGPU.jl 2.12.0 on an MI350X,
 # where an investigation script (not this code) matched the same rule. 0.10.8 has the same
@@ -462,7 +462,7 @@ backend_predicted_block_size(::KA.Backend, ck, ndrange) = nothing
 # path, so another version gets no prediction until the hardware suite's sweep has passed with it (the
 # suite says so): a number that is silently wrong would be worse than none.
 const _KA_GEOMETRY_CHECKED = (v"0.10.7", v"0.10.8", v"0.10.9")
-const _VENDOR_GEOMETRY_CHECKED = (; CUDA = (v"6.5.1",), AMDGPU = (v"2.12.0", v"2.13.1"))
+const _VENDOR_GEOMETRY_CHECKED = (; CUDA = (v"6.5.1", v"6.6.0"), AMDGPU = (v"2.12.0", v"2.13.1"))
 
 # Whether the prediction is made with this vendor package's version and this KernelAbstractions:
 # both in their sets, compared exactly (a prerelease or another patch is not in). Pure; each vendor

@@ -618,7 +618,7 @@ end
             ((dyn1, (1000,)), (sk, (1000,)), (sk, (10, 10)), (notka, (1000,)), (dck, (1000,))))
         # the gate: exact released versions of KernelAbstractions and of the vendor package, nothing in between
         pc = GPUDiagnostics._prediction_checked
-        @test pc(:CUDA, v"6.5.1", v"0.10.9") && pc(:CUDA, v"6.5.1", v"0.10.7") && pc(:CUDA, v"6.5.1", v"0.10.8")
+        @test pc(:CUDA, v"6.5.1", v"0.10.9") && pc(:CUDA, v"6.6.0", v"0.10.9") && pc(:CUDA, v"6.5.1", v"0.10.7") && pc(:CUDA, v"6.5.1", v"0.10.8")
         @test pc(:AMDGPU, v"2.12.0", v"0.10.7") && pc(:AMDGPU, v"2.13.1", v"0.10.9")
         @test !pc(:CUDA, v"6.5.1", v"0.10.9-rc1") && !pc(:CUDA, v"6.5.1", v"0.10.10") && !pc(:CUDA, v"6.5.1", v"0.10.6")
         @test !pc(:CUDA, v"6.5.2", v"0.10.9") && !pc(:CUDA, v"6.5.1-DEV", v"0.10.9") && !pc(:AMDGPU, v"2.13.0", v"0.10.9")
@@ -1444,6 +1444,10 @@ end
         st = [(file = "./float.jl", line = 492), (file = "/depot/packages/ForwardDiff/abc/src/dual.jl", line = 140),
             (file = "/home/u/.julia/dev/Mine/src/push.jl", line = 77), (file = "/home/u/.julia/dev/Mine/src/kernel.jl", line = 12)]
         @test user_frame(st) == st[3]
+        # Julia's own files with the path of the installation, as newer versions print them
+        base = SourceFrame(("/home/u/.julia/juliaup/julia-1.13.5+0.x64.linux.gnu/share/julia/base/float.jl", 492))
+        @test user_frame([SourceFrame(("share/julia/JuliaSyntax/src/a.jl", 3)), st[3]]) == st[3]
+        @test user_frame([base, st[3]]) == st[3] && user_frame([SourceFrame(("/home/u/share/julia/kernels.jl", 1)), st[3]]).line == 1
         @test user_frame(st[1:2]) == st[2] && user_frame(SourceFrame[]) === nothing   # no user frame: the outermost
 
         # report layer
