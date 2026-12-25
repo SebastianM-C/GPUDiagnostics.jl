@@ -1446,6 +1446,7 @@ end
         @test user_frame(st) == st[3]
         # Julia's own files with the path of the installation, as newer versions print them
         base = SourceFrame(("/home/u/.julia/juliaup/julia-1.13.5+0.x64.linux.gnu/share/julia/base/float.jl", 492))
+        @test user_frame([SourceFrame(("share/julia/JuliaSyntax/src/a.jl", 3)), st[3]]) == st[3]
         @test user_frame([base, st[3]]) == st[3] && user_frame([SourceFrame(("/home/u/share/julia/kernels.jl", 1)), st[3]]).line == 1
         @test user_frame(st[1:2]) == st[2] && user_frame(SourceFrame[]) === nothing   # no user frame: the outermost
 

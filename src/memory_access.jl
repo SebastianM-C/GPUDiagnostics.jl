@@ -279,7 +279,7 @@ end
 # `./float.jl` in nvdisasm's) or, on newer versions, under the installation's `…/share/julia/base/`;
 # `none`/`julia` for generated code; stdlib and registered packages live under `…/stdlib/…` and `…/packages/…`.
 _library_file(f::AbstractString) = dirname(f) in ("", ".") || f in ("none", "julia") ||
-    occursin(r"[/\\](packages|stdlib)[/\\]|[/\\]share[/\\]julia[/\\](base|Compiler)[/\\]", f)
+    occursin(r"[/\\](packages|stdlib)[/\\]|(^|[/\\])share[/\\]julia[/\\](base|Compiler|JuliaSyntax)[/\\]", f)
 
 """
     user_frame(stack) -> Union{SourceFrame, Nothing}

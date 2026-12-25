@@ -258,7 +258,7 @@ registered (CUPTI cannot remove them; without a recording they hand out no buffe
 can lose its records also after the call returned. CUDA.jl registers its own callbacks each time it
 traces. The recording holds CUDA.jl's CUPTI lock for its extent, and a `CUDA.@profile` inside `f` is
 not supported: on the same task it runs and takes the recording's buffer (the recording is then
-`:buffers_unreturned`, and that 4 MiB buffer stays allocated, each time this happens); on another
+`:buffers_unreturned`, and with CUDA.jl 6.5 that 4 MiB buffer stays allocated, each time this happens); on another
 task it waits until the recording ends, so an `f` that waits for such a task never finishes. A later
 recording is not affected. `CUDA.@metrics` or `CUDA.@sample` inside `f` throw. A failed stop leaves
 the buffers allocated, and every later recording in the process steps aside (`:teardown_failed`). Its

@@ -89,7 +89,7 @@ calls with its package's version). What ran: 0.10.9 with CUDA.jl 6.5.1, where th
 asserts the prediction equal to the recorded launch for the 76 cases above; 0.10.9 with CUDA.jl 6.6.0 on an RTX A4000, with the same assertions; 0.10.9 with AMDGPU.jl 2.13.1
 on an MI350X, where the ROCm section of the suite asserts it equal to the launched workgroup for eight
 shapes; 0.10.7 with AMDGPU.jl 2.12.0 on the same card model, where the investigation below (a script, not
-this code) matched the same rule. 0.10.8 has the same launch files and was not run. With another version, or on a backend without a prediction, the
+this code) matched the same rule. 0.10.8 has the same launch files and was not run, nor was CUDA.jl 6.6.0 with 0.10.7 or 0.10.8: its launch-size code is that of 6.5.1. With another version, or on a backend without a prediction, the
 `ndrange` is not used: the report falls back to the next source and a warning says so (a number that is
 silently wrong would be worse than none). The hardware suites run their sweeps with the version check
 bypassed, and fail on a version outside the sets with a message to add it once the sweep passes. The
@@ -197,8 +197,10 @@ The recording holds CUDA.jl's CUPTI lock (`CUPTI.activity_lock`) for its extent,
 task holds it. The lock is reentrant, and CUDA.jl's tools take it in two ways. `CUDA.@profile` waits for
 it, and inside a recorded block it is not supported. On the same task it runs, registers its own buffer
 callbacks and takes the kernel records, the buffer the recording had handed out among them: that
-recording ends `:buffers_unreturned`, and the buffer stays allocated (4 MiB each time this happens, so
-repeating it adds up), as the recorder cannot tell it from a buffer CUPTI still holds. On another task
+recording ends `:buffers_unreturned`, and with CUDA.jl 6.5 the buffer stays allocated (4 MiB each time this happens, so
+repeating it adds up), as the recorder cannot tell it from a buffer CUPTI still holds; CUDA.jl 6.6 takes the
+buffer over and frees it. The other way round, a buffer that a `CUDA.@profile` left with CUPTI and the next
+recording flushes out is not freed with CUDA.jl 6.6 (8 MiB each time). On another task
 it waits until the recording ends, so an `f` that waits for such a task never finishes, whatever code
 `f` calls. The hardware suite checks both, and that the
 recording after each, and a `CUDA.@profile` after them, get their own records. `CUDA.@metrics` and

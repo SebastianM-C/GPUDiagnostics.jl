@@ -593,7 +593,9 @@ function _results_layout(CUPTI::Module)
     fields = fieldnames(CUPTI.ActivityConfig)
     fields == (:activity_kinds, :available_buffers, :active_buffers, :results) && return :tuples
     fields == (:activity_kinds, :results) && isdefined(CUPTI, :BufferMemory) && isdefined(CUPTI, :ActivityBuffer) &&
-        fieldnames(CUPTI.ActivityBuffer) == (:ctx, :stream_id, :data, :valid_size) && _BUFFER_ALLOC > _BUFFER_BYTES && return :buffers
+        fieldtype(CUPTI.ActivityConfig, :results) == Vector{CUPTI.ActivityBuffer} &&
+        fieldnames(CUPTI.ActivityBuffer) == (:ctx, :stream_id, :data, :valid_size) &&
+        fieldtype(CUPTI.ActivityBuffer, :data) == CUPTI.BufferMemory && _BUFFER_ALLOC > _BUFFER_BYTES && return :buffers
     return nothing
 end
 # Whether CUDA.jl traces activity itself: 6.5 keeps the configuration in use, 6.6 only holds the lock, which
@@ -818,7 +820,8 @@ end
 
 # Buffers completed during the block that the recording did not allocate (or more completions than
 # slots), with the size each was handed to CUPTI with (this recording's are _BUFFER_BYTES; CUDA.jl's
-# own are 8 MiB).
+# own are 8 MiB). They are not read, nor freed: whose memory they are is not known here. With CUDA.jl 6.6 a
+# leftover of a `CUDA.@profile` that comes back here is lost to CUDA.jl's own cleanup, 8 MiB each time.
 function _foreign_buffers(r::_Recording)
     owned = Set(r.buffers[i] for i in 1:min(r.nbuffers[], length(r.buffers)) if r.buffers[i] != 0)
     foreign = [Int(r.done_size[i]) for i in _completed(r) if !(r.done[i] in owned)]
